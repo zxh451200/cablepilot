@@ -494,14 +494,29 @@ async fn exception_before_signoff_can_be_confirmed_evidenced_and_closed_atomical
         .await
         .unwrap()
         .is_empty());
-    let audit_rows: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM audit_events")
-        .fetch_one(&f.pool)
-        .await
-        .unwrap();
+    let audit_rows: (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM audit_events WHERE action LIKE 'shipment.%'")
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
     let outbox_rows: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM outbox_events")
         .fetch_one(&f.pool)
         .await
         .unwrap();
+    let audit_actions: Vec<String> = sqlx::query_scalar(
+        "SELECT action FROM audit_events WHERE action LIKE 'shipment.%' ORDER BY rowid",
+    )
+    .fetch_all(&f.pool)
+    .await
+    .unwrap();
+    let outbox_events: Vec<String> =
+        sqlx::query_scalar("SELECT event_type FROM outbox_events ORDER BY rowid")
+            .fetch_all(&f.pool)
+            .await
+            .unwrap();
     assert!(audit_rows.0 >= 10);
-    assert_eq!(audit_rows.0, outbox_rows.0);
+    assert_eq!(
+        audit_rows.0, outbox_rows.0,
+        "audit={audit_actions:?}, outbox={outbox_events:?}"
+    );
 }

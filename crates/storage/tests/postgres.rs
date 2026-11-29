@@ -156,7 +156,7 @@ fn postgres_sku_lock_static_contract() {
         .split_once("async fn get_warehouse(")
         .unwrap()
         .0;
-    assert!(update_impl.contains("AND version = $7"));
+    assert!(update_impl.contains("AND version = $9"));
     assert!(update_impl.contains("rows_affected() != 1"));
     assert!(!update_impl.contains("code ="));
     assert!(!update_impl.contains("base_unit_code ="));
@@ -196,7 +196,7 @@ fn postgres_reel_transfer_freeze_static_contract() {
         .unwrap()
         .0;
     assert!(update.contains("SET warehouse_id = $1"));
-    assert!(update.contains("AND version = $11"));
+    assert!(update.contains("AND version = $12"));
 
     let sqlite = include_str!("../src/sqlite.rs");
     assert!(sqlite.contains("begin_with(\"BEGIN IMMEDIATE\")"));
