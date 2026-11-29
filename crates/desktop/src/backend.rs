@@ -8,6 +8,7 @@
 use async_trait::async_trait;
 use cablepilot_core::ai::{AiTool, AiToolRegistry, AiToolResult};
 use cablepilot_core::domain::attachment::{Attachment, AttachmentSourceType, AttachmentVisibility};
+use cablepilot_core::domain::background::BackgroundJob;
 use cablepilot_core::domain::finance::{
     FinanceAgingQuery, FinanceAgingReport, FinancePayment, FinancePaymentResult,
     NewPaymentAllocation, PaymentAllocation,
@@ -18,6 +19,9 @@ use cablepilot_core::domain::identity::{
     SessionInfo, UserStatus,
 };
 use cablepilot_core::domain::ids::{new_id, DocumentId, ReelId, UserId};
+use cablepilot_core::domain::import::{
+    ImportJob, ImportMapping, ImportRow, ImportStatus, ImportTarget,
+};
 use cablepilot_core::domain::inventory::{NewTransferOrderLine, TransferOrderLine};
 use cablepilot_core::domain::invoice::{
     ExternalInvoiceEventKind, InvoiceHandoffOutcome, InvoiceRequestKind, InvoiceRequestSourceType,
@@ -26,6 +30,7 @@ use cablepilot_core::domain::location::{
     ReelLocationMove, WarehouseLocation, WarehouseLocationId, WarehouseRack,
 };
 use cablepilot_core::domain::master::{Company, Sku, SkuStatus, UpdateSkuCommand, Warehouse};
+use cablepilot_core::domain::opening_stock::OpeningStockBatch;
 use cablepilot_core::domain::partner::{BusinessPartner, PartnerContact, PartnerType};
 use cablepilot_core::domain::print::{PrintFailure, PrintJob, PrintPrinter, PrintSourceType};
 use cablepilot_core::domain::purchase::{
@@ -44,6 +49,9 @@ use cablepilot_core::domain::shipment::{
     DeliveryException, DeliveryExceptionType, DeliverySignoff, EvidenceLink, ShipmentStatus,
     SignoffLine, TrackingEvent,
 };
+use cablepilot_core::domain::stock_policy::{
+    PurchaseRequestDraft, PurchaseSuggestion, StockAlert, StockAlertStatus, StockPolicy,
+};
 use cablepilot_core::repository::{
     FulfillmentPlanState, InvoiceEventResult, InvoiceHandoffState, InvoiceRequestState,
     ShipmentState,
@@ -59,11 +67,19 @@ use cablepilot_core::services::location::{
     CreateReelLocationMoveCommand, CreateWarehouseLocationCommand, CreateWarehouseRackCommand,
     PostReelLocationMoveCommand, ReelLocationMoveResult,
 };
+use cablepilot_core::services::opening_stock::{
+    CreateOpeningStockCommand, OpeningStockService, OpeningStockState,
+    OpeningStockTransitionCommand,
+};
 use cablepilot_core::services::printing::{PreparePrintCommand, PrintService};
 use cablepilot_core::services::purchase::PurchaseReturnPostResult;
 use cablepilot_core::services::shipment::{
     ConfirmSignoffCommand, CreateShipmentCommand, CreateSignoffCommand, LinkEvidenceCommand,
     NewSignoffLine, OpenExceptionCommand, RecordTrackingEventCommand, ResolveExceptionCommand,
+};
+use cablepilot_core::services::stock_policy::{
+    AcknowledgeStockAlertCommand, ConvertPurchaseSuggestionCommand, RefreshStockPlanningCommand,
+    SaveStockPolicyCommand, StockPlanningService, StockRefreshResult,
 };
 use cablepilot_core::services::{FulfillmentService, QuoteService, SalesService};
 
@@ -90,8 +106,8 @@ use cablepilot_core::services::inventory::{
     UnfreezeReelCommand,
 };
 use cablepilot_core::services::{
-    AttachmentService, FinanceService, InventoryService, InvoiceService, PartnerService,
-    PurchaseService, QualityService, SetupService, ShipmentService,
+    AttachmentService, BackgroundService, FinanceService, ImportService, InventoryService,
+    InvoiceService, PartnerService, PurchaseService, QualityService, SetupService, ShipmentService,
 };
 use cablepilot_core::AppError;
 use cablepilot_storage::{FileSystemAttachmentStore, SqliteDatabase};
@@ -141,6 +157,7 @@ pub struct WorkspaceData {
     pub purchase_orders: Vec<(PurchaseOrder, Vec<PurchaseOrderLine>)>,
     pub goods_receipts: Vec<(GoodsReceipt, Vec<GoodsReceiptLine>)>,
     pub sales_quotes: Vec<(SalesQuote, Vec<SalesQuoteLine>)>,
+    pub quality_inspections: Vec<QualityInspection>,
     pub sales_orders: Vec<(SalesOrder, Vec<SalesOrderLine>)>,
     /// 物流单聚合；签收、异常、轨迹和证据均来自真实服务。
     pub shipments: Vec<ShipmentState>,
@@ -315,6 +332,68 @@ pub struct UploadAttachmentInput {
     pub content: Vec<u8>,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct UploadImportInput {
+    pub target_type: ImportTarget,
+    pub file_name: String,
+    pub declared_mime: String,
+    pub idempotency_key: String,
+    pub content: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CreateOpeningStockInput {
+    pub file_name: String,
+    pub declared_mime: String,
+    pub idempotency_key: String,
+    pub content: Vec<u8>,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SaveStockPolicyInput {
+    pub warehouse_id: Uuid,
+    pub sku_id: Uuid,
+    pub target_stock: Decimal,
+    pub min_order_qty: Decimal,
+    pub order_multiple: Decimal,
+    pub lead_time_days: u32,
+    pub enabled: bool,
+    /// None 新建；Some 按当前策略版本 CAS 更新。
+    pub expected_version: Option<i64>,
+    pub reason: String,
+    pub idempotency_key: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RefreshStockPlanningInput {
+    pub warehouse_id: Uuid,
+    pub sku_id: Uuid,
+    pub as_of: time::OffsetDateTime,
+    pub idempotency_key: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct AcknowledgeStockAlertInput {
+    pub warehouse_id: Uuid,
+    pub sku_id: Uuid,
+    pub expected_episode_no: i64,
+    pub expected_policy_version: i64,
+    pub acknowledged_at: time::OffsetDateTime,
+    pub idempotency_key: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ConvertPurchaseSuggestionInput {
+    pub warehouse_id: Uuid,
+    pub sku_id: Uuid,
+    pub suggestion_id: Uuid,
+    pub supplier_id: Option<Uuid>,
+    pub note: Option<String>,
+    pub converted_at: time::OffsetDateTime,
+    pub idempotency_key: String,
+}
+
 /// 保留未知结果的写请求；相同输入重试复用幂等键，输入变化则启用新请求。
 #[derive(Clone, Debug)]
 pub(crate) struct PendingWrite<T> {
@@ -394,6 +473,8 @@ impl_retryable_request!(
     SetSkuStatusInput,
     UpdateSkuInput,
     UploadAttachmentInput,
+    UploadImportInput,
+    CreateOpeningStockInput,
     CreateFulfillmentPlanInput,
     AllocateFulfillmentPlanInput,
     ReviseFulfillmentPlanLineInput,
@@ -416,6 +497,10 @@ impl_retryable_request!(
     ReconcileInvoiceHandoffInput,
     CreateExternalInvoiceInput,
     RecordExternalInvoiceEventInput,
+    SaveStockPolicyInput,
+    RefreshStockPlanningInput,
+    AcknowledgeStockAlertInput,
+    ConvertPurchaseSuggestionInput,
 );
 
 /// 建调拨单的界面输入；幂等键随完整输入保留，未知结果重试时不得更换。
@@ -1115,6 +1200,50 @@ pub trait WorkspaceBackend: Send + Sync {
     async fn upload_attachment(&self, input: UploadAttachmentInput)
         -> Result<Attachment, AppError>;
 
+    async fn list_import_jobs(
+        &self,
+        status: Option<ImportStatus>,
+        target_type: Option<ImportTarget>,
+    ) -> Result<Vec<ImportJob>, AppError>;
+    async fn get_import_job(&self, job_id: Uuid) -> Result<ImportJob, AppError>;
+    async fn list_import_rows(
+        &self,
+        job_id: Uuid,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Vec<ImportRow>, AppError>;
+    async fn upload_import(&self, input: UploadImportInput) -> Result<ImportJob, AppError>;
+    async fn map_import(&self, job_id: Uuid, mapping: ImportMapping)
+        -> Result<ImportJob, AppError>;
+    async fn validate_import(&self, job_id: Uuid) -> Result<ImportJob, AppError>;
+    async fn commit_import(&self, job_id: Uuid) -> Result<ImportJob, AppError>;
+    async fn cancel_import(&self, job_id: Uuid) -> Result<ImportJob, AppError>;
+    async fn retry_import(&self, job_id: Uuid) -> Result<ImportJob, AppError>;
+    async fn list_opening_stock(&self) -> Result<Vec<OpeningStockBatch>, AppError>;
+    async fn get_opening_stock(&self, batch_id: Uuid) -> Result<OpeningStockState, AppError>;
+    async fn create_opening_stock(
+        &self,
+        input: CreateOpeningStockInput,
+    ) -> Result<OpeningStockState, AppError>;
+    async fn approve_opening_stock(
+        &self,
+        batch_id: Uuid,
+        expected_version: i64,
+    ) -> Result<OpeningStockState, AppError>;
+    async fn post_opening_stock(
+        &self,
+        batch_id: Uuid,
+        expected_version: i64,
+    ) -> Result<OpeningStockState, AppError>;
+    async fn cancel_opening_stock(
+        &self,
+        batch_id: Uuid,
+        expected_version: i64,
+    ) -> Result<OpeningStockState, AppError>;
+    async fn list_background_jobs(&self) -> Result<Vec<BackgroundJob>, AppError>;
+    async fn cancel_background_job(&self, job_id: Uuid) -> Result<BackgroundJob, AppError>;
+    async fn retry_background_job(&self, job_id: Uuid) -> Result<BackgroundJob, AppError>;
+
     /// 下载已通过大小和 SHA-256 核验的原始字节。
     async fn download_attachment(
         &self,
@@ -1598,6 +1727,7 @@ pub trait WorkspaceBackend: Send + Sync {
     /// 盘号对账（只读）。
     async fn reconcile_reel(&self, reel_id: ReelId) -> Result<ReelReconciliation, AppError>;
 
+    async fn list_all_quality_inspections(&self) -> Result<Vec<QualityInspection>, AppError>;
     async fn list_quality_inspections(
         &self,
         reel_id: ReelId,
@@ -1758,6 +1888,33 @@ pub trait WorkspaceBackend: Send + Sync {
         &self,
         input: RecordFulfillmentScanInput,
     ) -> Result<PickScanEvent, AppError>;
+
+    // ---------- 安全库存与补货规划 ----------
+
+    async fn list_stock_policies(&self) -> Result<Vec<StockPolicy>, AppError>;
+    async fn list_stock_alerts(
+        &self,
+        status: Option<StockAlertStatus>,
+    ) -> Result<Vec<StockAlert>, AppError>;
+    async fn list_purchase_suggestions(&self) -> Result<Vec<PurchaseSuggestion>, AppError>;
+    async fn save_stock_policy(&self, input: SaveStockPolicyInput)
+        -> Result<StockPolicy, AppError>;
+    async fn refresh_stock_planning(
+        &self,
+        input: RefreshStockPlanningInput,
+    ) -> Result<StockRefreshResult, AppError>;
+    async fn acknowledge_stock_alert(
+        &self,
+        input: AcknowledgeStockAlertInput,
+    ) -> Result<StockAlert, AppError>;
+    async fn convert_purchase_suggestion(
+        &self,
+        input: ConvertPurchaseSuggestionInput,
+    ) -> Result<PurchaseRequestDraft, AppError>;
+    async fn get_purchase_request_draft(
+        &self,
+        draft_id: Uuid,
+    ) -> Result<PurchaseRequestDraft, AppError>;
 }
 
 // ---------- Solo：本机 SQLite ----------
@@ -1775,9 +1932,21 @@ pub struct SoloBackend {
     shipments: ShipmentService,
     invoices: InvoiceService,
     attachments: AttachmentService,
+    imports: ImportService,
+    opening_stock: OpeningStockService,
+    stock_planning: StockPlanningService,
+    background: BackgroundService,
+    worker_shutdown: Arc<std::sync::atomic::AtomicBool>,
     db: Arc<cablepilot_storage::SqliteDatabase>,
     warehouse: Warehouse,
     operator: crate::config::SoloOperator,
+}
+
+impl Drop for SoloBackend {
+    fn drop(&mut self) {
+        self.worker_shutdown
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 impl SoloBackend {
@@ -1801,6 +1970,30 @@ impl SoloBackend {
         };
         let inventory = InventoryService::new(db.clone());
         let sales = SalesService::new(db.clone(), inventory.clone());
+        let background = BackgroundService::new(db.clone());
+        let recovery_worker =
+            cablepilot_core::services::BackgroundWorker::new(background.clone(), 30);
+        let outbox_worker = cablepilot_core::services::OutboxWorker::new(db.clone(), 30, 50);
+        let outbox_handler: Arc<dyn cablepilot_core::services::OutboxHandler> = Arc::new(
+            cablepilot_core::services::AuditOutboxHandler::new(db.clone()),
+        );
+        let worker_shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let shutdown = worker_shutdown.clone();
+        let worker_tenant = company.tenant_id;
+        tokio::spawn(async move {
+            while !shutdown.load(std::sync::atomic::Ordering::Relaxed) {
+                if let Err(error) = recovery_worker.recover(worker_tenant, 100).await {
+                    tracing::error!(%error, "本机后台任务恢复失败");
+                }
+                if let Err(error) = outbox_worker
+                    .run_once(worker_tenant, outbox_handler.clone())
+                    .await
+                {
+                    tracing::error!(%error, "本机 Outbox 消费失败");
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+        });
         let backend = Arc::new(SoloBackend {
             setup: setup.clone(),
             inventory: inventory.clone(),
@@ -1814,6 +2007,11 @@ impl SoloBackend {
             shipments: ShipmentService::new(db.clone()),
             invoices: InvoiceService::new(db.clone()),
             attachments: AttachmentService::new(db.clone(), Arc::new(attachment_store)),
+            imports: ImportService::new(db.clone()),
+            opening_stock: OpeningStockService::new(db.clone()),
+            stock_planning: StockPlanningService::new(db.clone()),
+            background,
+            worker_shutdown,
             db: db.clone(),
             warehouse: warehouse.clone(),
             operator: crate::config::current_solo_operator(),
@@ -1893,6 +2091,96 @@ impl SoloBackend {
             )));
         }
         Ok((company, actor))
+    }
+
+    async fn stock_read_scope(
+        &self,
+    ) -> Result<
+        (
+            cablepilot_core::domain::master::Company,
+            AuthContext,
+            Vec<cablepilot_core::domain::master::Warehouse>,
+            Vec<Sku>,
+            Vec<CableReel>,
+        ),
+        AppError,
+    > {
+        let (company, actor) = self.attachment_context().await?;
+        actor.require(permission::INVENTORY_VIEW)?;
+        let warehouses = self.setup.warehouses(company.tenant_id).await?;
+        let skus = self.setup.skus(company.tenant_id).await?;
+        let reels = self.inventory.list_reels(company.tenant_id).await?;
+        Ok((company, actor, warehouses, skus, reels))
+    }
+
+    async fn stock_dimension_scope(
+        &self,
+        company: &cablepilot_core::domain::master::Company,
+        actor: &AuthContext,
+        warehouse_id: Uuid,
+        sku_id: Uuid,
+        required_permission: Option<&str>,
+    ) -> Result<(), AppError> {
+        if let Some(required) = required_permission {
+            actor.require(required)?;
+        } else if !actor.can(permission::INVENTORY_ADJUST)
+            && !actor.can(permission::PURCHASE_MANAGE)
+        {
+            return Err(AppError::Forbidden(
+                "库存规划需要 inventory.adjust 或 purchase.order.manage".into(),
+            ));
+        }
+        let warehouse = self
+            .setup
+            .warehouses(company.tenant_id)
+            .await?
+            .into_iter()
+            .find(|warehouse| warehouse.id == warehouse_id)
+            .ok_or_else(|| AppError::NotFound(format!("仓库 {warehouse_id}")))?;
+        if warehouse.organization_id != company.organization_id
+            || !actor.allows_warehouse("warehouse", company.organization_id, warehouse_id)
+            || !actor.allows_object(
+                "warehouse",
+                company.organization_id,
+                Some(warehouse_id),
+                None,
+                &[],
+                warehouse_id,
+            )
+        {
+            return Err(AppError::Forbidden(format!(
+                "当前授权范围不含仓库 {warehouse_id}"
+            )));
+        }
+        let sku = self.setup.get_sku(company.tenant_id, sku_id).await?;
+        if !actor.allows_object("sku", company.organization_id, None, None, &[], sku.id) {
+            return Err(AppError::Forbidden(format!(
+                "当前授权范围不含商品 {sku_id}"
+            )));
+        }
+        if sku.reel_tracked {
+            let reels = self.inventory.list_reels(company.tenant_id).await?;
+            if !actor.allows_warehouse("reel", company.organization_id, warehouse_id)
+                || reels
+                    .iter()
+                    .filter(|reel| reel.warehouse_id == warehouse_id && reel.sku_id == sku.id)
+                    .any(|reel| {
+                        !actor.allows_object(
+                            "reel",
+                            company.organization_id,
+                            Some(warehouse_id),
+                            None,
+                            &[],
+                            reel.id,
+                        )
+                    })
+            {
+                return Err(AppError::Forbidden(format!(
+                    "当前授权范围不含仓库 {warehouse_id} 的盘号库存证据"
+                )));
+            }
+        }
+        Ok(())
     }
 
     async fn scoped_rack(
@@ -2026,6 +2314,55 @@ impl SoloBackend {
     }
 }
 
+fn stock_dimension_visible(
+    company: &cablepilot_core::domain::master::Company,
+    actor: &AuthContext,
+    warehouses: &[cablepilot_core::domain::master::Warehouse],
+    skus: &[Sku],
+    reels: &[CableReel],
+    warehouse_id: Uuid,
+    sku_id: Uuid,
+) -> bool {
+    let Some(warehouse) = warehouses
+        .iter()
+        .find(|warehouse| warehouse.id == warehouse_id)
+    else {
+        return false;
+    };
+    let Some(sku) = skus.iter().find(|sku| sku.id == sku_id) else {
+        return false;
+    };
+    if warehouse.organization_id != company.organization_id
+        || !actor.allows_warehouse("warehouse", company.organization_id, warehouse_id)
+        || !actor.allows_object(
+            "warehouse",
+            company.organization_id,
+            Some(warehouse_id),
+            None,
+            &[],
+            warehouse_id,
+        )
+        || !actor.allows_object("sku", company.organization_id, None, None, &[], sku_id)
+    {
+        return false;
+    }
+    !sku.reel_tracked
+        || (actor.allows_warehouse("reel", company.organization_id, warehouse_id)
+            && reels
+                .iter()
+                .filter(|reel| reel.warehouse_id == warehouse_id && reel.sku_id == sku_id)
+                .all(|reel| {
+                    actor.allows_object(
+                        "reel",
+                        company.organization_id,
+                        Some(warehouse_id),
+                        None,
+                        &[],
+                        reel.id,
+                    )
+                }))
+}
+
 #[async_trait]
 impl WorkspaceBackend for SoloBackend {
     async fn load(&self) -> Result<WorkspaceData, AppError> {
@@ -2041,6 +2378,7 @@ impl WorkspaceBackend for SoloBackend {
         let purchase_orders = self.purchase.list_orders(company.tenant_id).await?;
         let goods_receipts = self.purchase.list_receipts(company.tenant_id).await?;
         let sales_quotes = self.quotes.list_quotes(company.tenant_id).await?;
+        let quality_inspections = self.list_all_quality_inspections().await?;
         let sales_orders = self.sales.list_orders(company.tenant_id).await?;
         let shipments = self
             .shipments
@@ -2112,6 +2450,7 @@ impl WorkspaceBackend for SoloBackend {
             purchase_orders,
             goods_receipts,
             sales_quotes,
+            quality_inspections,
             sales_orders,
             shipments,
             order_reservations,
@@ -2252,6 +2591,244 @@ impl WorkspaceBackend for SoloBackend {
                 actor,
                 content: input.content,
             })
+            .await
+    }
+
+    async fn list_import_jobs(
+        &self,
+        status: Option<ImportStatus>,
+        target_type: Option<ImportTarget>,
+    ) -> Result<Vec<ImportJob>, AppError> {
+        let (company, actor) = self.attachment_context().await?;
+        self.imports
+            .list(&actor, company.organization_id, status, target_type, 50)
+            .await
+    }
+
+    async fn get_import_job(&self, job_id: Uuid) -> Result<ImportJob, AppError> {
+        let (company, actor) = self.attachment_context().await?;
+        self.imports
+            .get(&actor, company.organization_id, job_id)
+            .await
+    }
+
+    async fn list_import_rows(
+        &self,
+        job_id: Uuid,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Vec<ImportRow>, AppError> {
+        let (company, actor) = self.attachment_context().await?;
+        self.imports
+            .rows(&actor, company.organization_id, job_id, limit, offset)
+            .await
+    }
+
+    async fn upload_import(&self, input: UploadImportInput) -> Result<ImportJob, AppError> {
+        let (company, actor) = self.attachment_context().await?;
+        let job = self
+            .imports
+            .upload(
+                &actor,
+                company.organization_id,
+                input.target_type,
+                input.file_name,
+                input.declared_mime,
+                input.content,
+                &input.idempotency_key,
+            )
+            .await?;
+        let service = self.imports.clone();
+        let job_id = job.id;
+        let organization_id = company.organization_id;
+        tokio::spawn(async move {
+            if let Err(error) = service.scan(&actor, organization_id, job_id).await {
+                tracing::error!(%error, %job_id, "local import scan failed");
+            }
+        });
+        Ok(job)
+    }
+
+    async fn map_import(
+        &self,
+        job_id: Uuid,
+        mapping: ImportMapping,
+    ) -> Result<ImportJob, AppError> {
+        let (company, actor) = self.attachment_context().await?;
+        self.imports
+            .map(&actor, company.organization_id, job_id, mapping)
+            .await
+    }
+
+    async fn validate_import(&self, job_id: Uuid) -> Result<ImportJob, AppError> {
+        let (company, actor) = self.attachment_context().await?;
+        self.imports
+            .validate(&actor, company.organization_id, job_id)
+            .await
+    }
+
+    async fn commit_import(&self, job_id: Uuid) -> Result<ImportJob, AppError> {
+        let (company, actor) = self.attachment_context().await?;
+        let service = self.imports.clone();
+        let commit_actor = actor.clone();
+        let organization_id = company.organization_id;
+        tokio::spawn(async move {
+            if let Err(error) = service.commit(&commit_actor, organization_id, job_id).await {
+                tracing::error!(%error, %job_id, "local import commit failed");
+            }
+        });
+        self.imports.get(&actor, organization_id, job_id).await
+    }
+
+    async fn cancel_import(&self, job_id: Uuid) -> Result<ImportJob, AppError> {
+        let (company, actor) = self.attachment_context().await?;
+        self.imports
+            .cancel(&actor, company.organization_id, job_id)
+            .await
+    }
+
+    async fn retry_import(&self, job_id: Uuid) -> Result<ImportJob, AppError> {
+        let (company, actor) = self.attachment_context().await?;
+        let service = self.imports.clone();
+        let retry_actor = actor.clone();
+        let organization_id = company.organization_id;
+        tokio::spawn(async move {
+            if let Err(error) = service.retry(&retry_actor, organization_id, job_id).await {
+                tracing::error!(%error, %job_id, "local import retry failed");
+            }
+        });
+        self.imports.get(&actor, organization_id, job_id).await
+    }
+
+    async fn list_opening_stock(&self) -> Result<Vec<OpeningStockBatch>, AppError> {
+        let company = self
+            .setup
+            .company()
+            .await?
+            .ok_or_else(|| AppError::NotFound("企业账套".into()))?;
+        self.opening_stock
+            .list(company.tenant_id, company.organization_id, 100)
+            .await
+    }
+
+    async fn get_opening_stock(&self, batch_id: Uuid) -> Result<OpeningStockState, AppError> {
+        let company = self
+            .setup
+            .company()
+            .await?
+            .ok_or_else(|| AppError::NotFound("企业账套".into()))?;
+        self.opening_stock
+            .get(company.tenant_id, company.organization_id, batch_id)
+            .await
+    }
+
+    async fn create_opening_stock(
+        &self,
+        input: CreateOpeningStockInput,
+    ) -> Result<OpeningStockState, AppError> {
+        let company = self
+            .setup
+            .company()
+            .await?
+            .ok_or_else(|| AppError::NotFound("企业账套".into()))?;
+        self.opening_stock
+            .create(CreateOpeningStockCommand {
+                tenant_id: company.tenant_id,
+                organization_id: company.organization_id,
+                actor_user_id: crate::config::SoloOperator::Operator.user_id(),
+                file_name: input.file_name,
+                declared_mime: input.declared_mime,
+                content: input.content,
+                idempotency_key: input.idempotency_key,
+                reason: input.reason,
+            })
+            .await
+    }
+
+    async fn approve_opening_stock(
+        &self,
+        batch_id: Uuid,
+        expected_version: i64,
+    ) -> Result<OpeningStockState, AppError> {
+        let company = self
+            .setup
+            .company()
+            .await?
+            .ok_or_else(|| AppError::NotFound("企业账套".into()))?;
+        self.opening_stock
+            .approve(OpeningStockTransitionCommand {
+                tenant_id: company.tenant_id,
+                organization_id: company.organization_id,
+                actor_user_id: crate::config::SoloOperator::Reviewer.user_id(),
+                batch_id,
+                expected_version,
+            })
+            .await
+    }
+
+    async fn post_opening_stock(
+        &self,
+        batch_id: Uuid,
+        expected_version: i64,
+    ) -> Result<OpeningStockState, AppError> {
+        let company = self
+            .setup
+            .company()
+            .await?
+            .ok_or_else(|| AppError::NotFound("企业账套".into()))?;
+        self.opening_stock
+            .post(OpeningStockTransitionCommand {
+                tenant_id: company.tenant_id,
+                organization_id: company.organization_id,
+                actor_user_id: crate::config::SoloOperator::Reviewer.user_id(),
+                batch_id,
+                expected_version,
+            })
+            .await?;
+        self.opening_stock
+            .get(company.tenant_id, company.organization_id, batch_id)
+            .await
+    }
+
+    async fn cancel_opening_stock(
+        &self,
+        batch_id: Uuid,
+        expected_version: i64,
+    ) -> Result<OpeningStockState, AppError> {
+        let company = self
+            .setup
+            .company()
+            .await?
+            .ok_or_else(|| AppError::NotFound("企业账套".into()))?;
+        self.opening_stock
+            .cancel(OpeningStockTransitionCommand {
+                tenant_id: company.tenant_id,
+                organization_id: company.organization_id,
+                actor_user_id: crate::config::SoloOperator::Operator.user_id(),
+                batch_id,
+                expected_version,
+            })
+            .await
+    }
+
+    async fn list_background_jobs(&self) -> Result<Vec<BackgroundJob>, AppError> {
+        let (company, actor) = self.attachment_context().await?;
+        self.background
+            .list(&actor, company.organization_id, None, 100)
+            .await
+    }
+
+    async fn cancel_background_job(&self, job_id: Uuid) -> Result<BackgroundJob, AppError> {
+        let (company, actor) = self.attachment_context().await?;
+        self.background
+            .cancel(&actor, company.organization_id, job_id)
+            .await
+    }
+
+    async fn retry_background_job(&self, job_id: Uuid) -> Result<BackgroundJob, AppError> {
+        let (company, actor) = self.attachment_context().await?;
+        self.background
+            .retry(&actor, company.organization_id, job_id)
             .await
     }
 
@@ -4283,6 +4860,17 @@ impl WorkspaceBackend for SoloBackend {
             .await
     }
 
+    async fn list_all_quality_inspections(&self) -> Result<Vec<QualityInspection>, AppError> {
+        let company = self
+            .setup
+            .company()
+            .await?
+            .ok_or_else(|| AppError::NotFound("企业账套".into()))?;
+        self.quality
+            .list_inspections_for_organization(company.tenant_id, company.organization_id)
+            .await
+    }
+
     async fn list_quality_inspections(
         &self,
         reel_id: ReelId,
@@ -4892,6 +5480,224 @@ impl WorkspaceBackend for SoloBackend {
             })
             .await
     }
+    async fn list_stock_policies(&self) -> Result<Vec<StockPolicy>, AppError> {
+        let (company, actor, warehouses, skus, reels) = self.stock_read_scope().await?;
+        let policies = self
+            .stock_planning
+            .list_policies(company.tenant_id, company.organization_id)
+            .await?;
+        Ok(policies
+            .into_iter()
+            .filter(|policy| {
+                stock_dimension_visible(
+                    &company,
+                    &actor,
+                    &warehouses,
+                    &skus,
+                    &reels,
+                    policy.warehouse_id,
+                    policy.sku_id,
+                )
+            })
+            .collect())
+    }
+
+    async fn list_stock_alerts(
+        &self,
+        status: Option<StockAlertStatus>,
+    ) -> Result<Vec<StockAlert>, AppError> {
+        let (company, actor, warehouses, skus, reels) = self.stock_read_scope().await?;
+        let alerts = self
+            .stock_planning
+            .list_alerts(company.tenant_id, company.organization_id, status)
+            .await?;
+        Ok(alerts
+            .into_iter()
+            .filter(|alert| {
+                stock_dimension_visible(
+                    &company,
+                    &actor,
+                    &warehouses,
+                    &skus,
+                    &reels,
+                    alert.warehouse_id,
+                    alert.sku_id,
+                )
+            })
+            .collect())
+    }
+
+    async fn list_purchase_suggestions(&self) -> Result<Vec<PurchaseSuggestion>, AppError> {
+        let (company, actor, warehouses, skus, reels) = self.stock_read_scope().await?;
+        let suggestions = self
+            .stock_planning
+            .list_suggestions(company.tenant_id, company.organization_id)
+            .await?;
+        Ok(suggestions
+            .into_iter()
+            .filter(|suggestion| {
+                stock_dimension_visible(
+                    &company,
+                    &actor,
+                    &warehouses,
+                    &skus,
+                    &reels,
+                    suggestion.warehouse_id,
+                    suggestion.sku_id,
+                )
+            })
+            .collect())
+    }
+
+    async fn save_stock_policy(
+        &self,
+        input: SaveStockPolicyInput,
+    ) -> Result<StockPolicy, AppError> {
+        let (company, actor) = self.attachment_context().await?;
+        self.stock_dimension_scope(
+            &company,
+            &actor,
+            input.warehouse_id,
+            input.sku_id,
+            Some(permission::PURCHASE_MANAGE),
+        )
+        .await?;
+        self.stock_planning
+            .save_policy(SaveStockPolicyCommand {
+                tenant_id: company.tenant_id,
+                organization_id: company.organization_id,
+                warehouse_id: input.warehouse_id,
+                sku_id: input.sku_id,
+                target_stock: input.target_stock,
+                min_order_qty: input.min_order_qty,
+                order_multiple: input.order_multiple,
+                lead_time_days: input.lead_time_days,
+                enabled: input.enabled,
+                expected_version: input.expected_version,
+                actor_user_id: self.local_user_id(),
+                reason: input.reason,
+                idempotency_key: input.idempotency_key,
+            })
+            .await
+    }
+
+    async fn refresh_stock_planning(
+        &self,
+        input: RefreshStockPlanningInput,
+    ) -> Result<StockRefreshResult, AppError> {
+        let (company, actor) = self.attachment_context().await?;
+        self.stock_dimension_scope(&company, &actor, input.warehouse_id, input.sku_id, None)
+            .await?;
+        self.stock_planning
+            .refresh(RefreshStockPlanningCommand {
+                tenant_id: company.tenant_id,
+                organization_id: company.organization_id,
+                warehouse_id: input.warehouse_id,
+                sku_id: input.sku_id,
+                as_of: input.as_of,
+                actor_user_id: self.local_user_id(),
+                idempotency_key: input.idempotency_key,
+            })
+            .await
+    }
+
+    async fn acknowledge_stock_alert(
+        &self,
+        input: AcknowledgeStockAlertInput,
+    ) -> Result<StockAlert, AppError> {
+        let (company, actor) = self.attachment_context().await?;
+        self.stock_dimension_scope(&company, &actor, input.warehouse_id, input.sku_id, None)
+            .await?;
+        self.stock_planning
+            .acknowledge_alert(AcknowledgeStockAlertCommand {
+                tenant_id: company.tenant_id,
+                organization_id: company.organization_id,
+                warehouse_id: input.warehouse_id,
+                sku_id: input.sku_id,
+                expected_episode_no: input.expected_episode_no,
+                expected_policy_version: input.expected_policy_version,
+                acknowledged_at: input.acknowledged_at,
+                actor_user_id: self.local_user_id(),
+                idempotency_key: input.idempotency_key,
+            })
+            .await
+    }
+
+    async fn convert_purchase_suggestion(
+        &self,
+        input: ConvertPurchaseSuggestionInput,
+    ) -> Result<PurchaseRequestDraft, AppError> {
+        let (company, actor) = self.attachment_context().await?;
+        self.stock_dimension_scope(
+            &company,
+            &actor,
+            input.warehouse_id,
+            input.sku_id,
+            Some(permission::PURCHASE_MANAGE),
+        )
+        .await?;
+        if let Some(supplier_id) = input.supplier_id {
+            let supplier = self
+                .partners
+                .get_partner(company.tenant_id, supplier_id)
+                .await?;
+            if !matches!(
+                supplier.partner_type,
+                PartnerType::Supplier | PartnerType::Both
+            ) {
+                return Err(AppError::Validation(
+                    "采购申请供应商必须是供应商伙伴".into(),
+                ));
+            }
+            if !actor.allows_object(
+                "partner",
+                company.organization_id,
+                None,
+                None,
+                &[],
+                supplier_id,
+            ) {
+                return Err(AppError::Forbidden(format!(
+                    "当前授权范围不含供应商 {supplier_id}"
+                )));
+            }
+        }
+        self.stock_planning
+            .convert_to_purchase_request_draft(ConvertPurchaseSuggestionCommand {
+                tenant_id: company.tenant_id,
+                organization_id: company.organization_id,
+                warehouse_id: input.warehouse_id,
+                sku_id: input.sku_id,
+                suggestion_id: input.suggestion_id,
+                supplier_id: input.supplier_id,
+                note: input.note,
+                converted_at: input.converted_at,
+                actor_user_id: self.local_user_id(),
+                idempotency_key: input.idempotency_key,
+            })
+            .await
+    }
+
+    async fn get_purchase_request_draft(
+        &self,
+        draft_id: Uuid,
+    ) -> Result<PurchaseRequestDraft, AppError> {
+        let (company, actor) = self.attachment_context().await?;
+        actor.require(permission::INVENTORY_VIEW)?;
+        let draft = self
+            .stock_planning
+            .get_purchase_request_draft(company.tenant_id, company.organization_id, draft_id)
+            .await?;
+        self.stock_dimension_scope(
+            &company,
+            &actor,
+            draft.warehouse_id,
+            draft.sku_id,
+            Some(permission::INVENTORY_VIEW),
+        )
+        .await?;
+        Ok(draft)
+    }
 }
 
 fn solo_identity_unavailable() -> AppError {
@@ -5300,6 +6106,7 @@ mod wire {
     use cablepilot_core::domain::reel::QualityStatus;
     use cablepilot_core::domain::shipment::{DeliveryExceptionType, ShipmentStatus};
     use serde::{Deserialize, Serialize};
+    use time::OffsetDateTime;
 
     #[derive(Serialize)]
     pub struct UploadAttachment {
@@ -5580,6 +6387,43 @@ mod wire {
     pub struct PostReelLocationMove {
         pub expected_document_version: i64,
         pub expected_reel_version: i64,
+    }
+
+    // ---------- 安全库存 API 请求体（身份与幂等键由 HTTP helper 注入） ----------
+
+    #[derive(Serialize)]
+    pub struct SaveStockPolicy {
+        pub target_stock: Decimal,
+        pub min_order_qty: Decimal,
+        pub order_multiple: Decimal,
+        pub lead_time_days: u32,
+        pub enabled: bool,
+        pub expected_version: Option<i64>,
+        pub reason: String,
+    }
+
+    #[derive(Serialize)]
+    pub struct RefreshStockPlanning {
+        #[serde(with = "time::serde::rfc3339")]
+        pub as_of: OffsetDateTime,
+    }
+
+    #[derive(Serialize)]
+    pub struct AcknowledgeStockAlert {
+        pub expected_episode_no: i64,
+        pub expected_policy_version: i64,
+        #[serde(with = "time::serde::rfc3339")]
+        pub acknowledged_at: OffsetDateTime,
+    }
+
+    #[derive(Serialize)]
+    pub struct ConvertPurchaseSuggestion {
+        pub warehouse_id: Uuid,
+        pub sku_id: Uuid,
+        pub supplier_id: Option<Uuid>,
+        pub note: Option<String>,
+        #[serde(with = "time::serde::rfc3339")]
+        pub converted_at: OffsetDateTime,
     }
 
     #[derive(Serialize)]
@@ -5865,6 +6709,9 @@ impl WorkspaceBackend for BusinessBackend {
         let sales_quotes: Vec<(SalesQuote, Vec<SalesQuoteLine>)> = self
             .optional_list("/api/v1/quotes", "quotes", &mut access)
             .await?;
+        let quality_inspections: Vec<QualityInspection> = self
+            .optional_list("/api/v1/quality/inspections", "reels", &mut access)
+            .await?;
         let sales_orders: Vec<(SalesOrder, Vec<SalesOrderLine>)> = self
             .optional_list("/api/v1/sales/orders", "sales", &mut access)
             .await?;
@@ -5938,6 +6785,7 @@ impl WorkspaceBackend for BusinessBackend {
             purchase_orders,
             goods_receipts,
             sales_quotes,
+            quality_inspections,
             sales_orders,
             shipments,
             order_reservations,
@@ -6061,6 +6909,211 @@ impl WorkspaceBackend for BusinessBackend {
             .json::<Attachment>()
             .await
             .map_err(|error| AppError::Storage(format!("附件上传响应无法解析：{error}")))
+    }
+
+    async fn list_import_jobs(
+        &self,
+        status: Option<ImportStatus>,
+        target_type: Option<ImportTarget>,
+    ) -> Result<Vec<ImportJob>, AppError> {
+        let mut query = Vec::new();
+        if let Some(status) = status {
+            query.push(format!("status={}", status.as_code()));
+        }
+        if let Some(target_type) = target_type {
+            query.push(format!("target_type={}", target_type.as_code()));
+        }
+        let suffix = if query.is_empty() {
+            String::new()
+        } else {
+            format!("?{}", query.join("&"))
+        };
+        self.get_json(&format!("/api/v1/imports{suffix}")).await
+    }
+
+    async fn get_import_job(&self, job_id: Uuid) -> Result<ImportJob, AppError> {
+        self.get_json(&format!("/api/v1/imports/{job_id}")).await
+    }
+
+    async fn list_import_rows(
+        &self,
+        job_id: Uuid,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Vec<ImportRow>, AppError> {
+        self.get_json(&format!(
+            "/api/v1/imports/{job_id}/rows?limit={limit}&offset={offset}"
+        ))
+        .await
+    }
+
+    async fn upload_import(&self, input: UploadImportInput) -> Result<ImportJob, AppError> {
+        let body = serde_json::json!({
+            "target_type": input.target_type,
+            "file_name": input.file_name,
+            "declared_mime": input.declared_mime,
+            "content_base64": standard_base64(&input.content),
+        });
+        let json = serde_json::to_vec(&body)
+            .map_err(|error| AppError::Validation(format!("导入请求无法序列化：{error}")))?;
+        let url = format!("{}/api/v1/imports", self.base_url());
+        let response = self
+            .http
+            .post(&url)
+            .bearer_auth(&self.config.api_token)
+            .header("Idempotency-Key", input.idempotency_key)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .timeout(std::time::Duration::from_secs(120))
+            .body(json)
+            .send()
+            .await
+            .map_err(|error| AppError::Storage(format!("无法连接服务器：{error}")))?;
+        let response = ensure_success(response).await?;
+        response
+            .json::<ImportJob>()
+            .await
+            .map_err(|error| AppError::Storage(format!("导入上传响应无法解析：{error}")))
+    }
+
+    async fn map_import(
+        &self,
+        job_id: Uuid,
+        mapping: ImportMapping,
+    ) -> Result<ImportJob, AppError> {
+        self.post_json(
+            &format!("/api/v1/imports/{job_id}/mapping"),
+            &serde_json::json!({"mapping": mapping}),
+        )
+        .await
+    }
+
+    async fn validate_import(&self, job_id: Uuid) -> Result<ImportJob, AppError> {
+        self.post_json::<serde_json::Value, ImportJob>(
+            &format!("/api/v1/imports/{job_id}/validate"),
+            &serde_json::json!({}),
+        )
+        .await
+    }
+
+    async fn commit_import(&self, job_id: Uuid) -> Result<ImportJob, AppError> {
+        self.post_json::<serde_json::Value, ImportJob>(
+            &format!("/api/v1/imports/{job_id}/commit"),
+            &serde_json::json!({}),
+        )
+        .await
+    }
+
+    async fn cancel_import(&self, job_id: Uuid) -> Result<ImportJob, AppError> {
+        self.post_json::<serde_json::Value, ImportJob>(
+            &format!("/api/v1/imports/{job_id}/cancel"),
+            &serde_json::json!({}),
+        )
+        .await
+    }
+
+    async fn retry_import(&self, job_id: Uuid) -> Result<ImportJob, AppError> {
+        self.post_json::<serde_json::Value, ImportJob>(
+            &format!("/api/v1/imports/{job_id}/retry"),
+            &serde_json::json!({}),
+        )
+        .await
+    }
+
+    async fn list_opening_stock(&self) -> Result<Vec<OpeningStockBatch>, AppError> {
+        self.get_json("/api/v1/opening-stock?limit=100").await
+    }
+
+    async fn get_opening_stock(&self, batch_id: Uuid) -> Result<OpeningStockState, AppError> {
+        self.get_json(&format!("/api/v1/opening-stock/{batch_id}"))
+            .await
+    }
+
+    async fn create_opening_stock(
+        &self,
+        input: CreateOpeningStockInput,
+    ) -> Result<OpeningStockState, AppError> {
+        let body = serde_json::json!({
+            "file_name": input.file_name,
+            "declared_mime": input.declared_mime,
+            "content_base64": standard_base64(&input.content),
+            "reason": input.reason,
+        });
+        let json = serde_json::to_vec(&body)
+            .map_err(|error| AppError::Validation(format!("期初请求无法序列化：{error}")))?;
+        let url = format!("{}/api/v1/opening-stock", self.base_url());
+        let response = self
+            .http
+            .post(&url)
+            .bearer_auth(&self.config.api_token)
+            .header("Idempotency-Key", input.idempotency_key)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .timeout(std::time::Duration::from_secs(120))
+            .body(json)
+            .send()
+            .await
+            .map_err(|error| AppError::Storage(format!("无法连接服务器：{error}")))?;
+        let response = ensure_success(response).await?;
+        response
+            .json::<OpeningStockState>()
+            .await
+            .map_err(|error| AppError::Storage(format!("期初上传响应无法解析：{error}")))
+    }
+
+    async fn approve_opening_stock(
+        &self,
+        batch_id: Uuid,
+        expected_version: i64,
+    ) -> Result<OpeningStockState, AppError> {
+        self.post_json(
+            &format!("/api/v1/opening-stock/{batch_id}/approve"),
+            &serde_json::json!({ "expected_version": expected_version }),
+        )
+        .await
+    }
+
+    async fn post_opening_stock(
+        &self,
+        batch_id: Uuid,
+        expected_version: i64,
+    ) -> Result<OpeningStockState, AppError> {
+        self.post_json::<serde_json::Value, serde_json::Value>(
+            &format!("/api/v1/opening-stock/{batch_id}/post"),
+            &serde_json::json!({ "expected_version": expected_version }),
+        )
+        .await?;
+        self.get_opening_stock(batch_id).await
+    }
+
+    async fn cancel_opening_stock(
+        &self,
+        batch_id: Uuid,
+        expected_version: i64,
+    ) -> Result<OpeningStockState, AppError> {
+        self.post_json(
+            &format!("/api/v1/opening-stock/{batch_id}/cancel"),
+            &serde_json::json!({ "expected_version": expected_version }),
+        )
+        .await
+    }
+
+    async fn list_background_jobs(&self) -> Result<Vec<BackgroundJob>, AppError> {
+        self.get_json("/api/v1/jobs?limit=100").await
+    }
+
+    async fn cancel_background_job(&self, job_id: Uuid) -> Result<BackgroundJob, AppError> {
+        self.post_json(
+            &format!("/api/v1/jobs/{job_id}/cancel"),
+            &serde_json::json!({}),
+        )
+        .await
+    }
+
+    async fn retry_background_job(&self, job_id: Uuid) -> Result<BackgroundJob, AppError> {
+        self.post_json(
+            &format!("/api/v1/jobs/{job_id}/retry"),
+            &serde_json::json!({}),
+        )
+        .await
     }
 
     async fn download_attachment(
@@ -6234,6 +7287,112 @@ impl WorkspaceBackend for BusinessBackend {
             &input.idempotency_key,
         )
         .await
+    }
+
+    async fn list_stock_policies(&self) -> Result<Vec<StockPolicy>, AppError> {
+        self.get_json("/api/v1/stock-policies").await
+    }
+
+    async fn list_stock_alerts(
+        &self,
+        status: Option<StockAlertStatus>,
+    ) -> Result<Vec<StockAlert>, AppError> {
+        let path = match status {
+            Some(status) => format!("/api/v1/stock-alerts?status={}", status.as_code()),
+            None => "/api/v1/stock-alerts".into(),
+        };
+        self.get_json(&path).await
+    }
+
+    async fn list_purchase_suggestions(&self) -> Result<Vec<PurchaseSuggestion>, AppError> {
+        self.get_json("/api/v1/purchase-suggestions").await
+    }
+
+    async fn save_stock_policy(
+        &self,
+        input: SaveStockPolicyInput,
+    ) -> Result<StockPolicy, AppError> {
+        self.request_json_with_key(
+            reqwest::Method::PUT,
+            &format!(
+                "/api/v1/stock-policies/{}/{}",
+                input.warehouse_id, input.sku_id
+            ),
+            Some(&wire::SaveStockPolicy {
+                target_stock: input.target_stock,
+                min_order_qty: input.min_order_qty,
+                order_multiple: input.order_multiple,
+                lead_time_days: input.lead_time_days,
+                enabled: input.enabled,
+                expected_version: input.expected_version,
+                reason: input.reason,
+            }),
+            Some(&input.idempotency_key),
+        )
+        .await
+    }
+
+    async fn refresh_stock_planning(
+        &self,
+        input: RefreshStockPlanningInput,
+    ) -> Result<StockRefreshResult, AppError> {
+        self.post_json_with_key(
+            &format!(
+                "/api/v1/stock-planning/{}/{}/refresh",
+                input.warehouse_id, input.sku_id
+            ),
+            &wire::RefreshStockPlanning { as_of: input.as_of },
+            &input.idempotency_key,
+        )
+        .await
+    }
+
+    async fn acknowledge_stock_alert(
+        &self,
+        input: AcknowledgeStockAlertInput,
+    ) -> Result<StockAlert, AppError> {
+        self.post_json_with_key(
+            &format!(
+                "/api/v1/stock-alerts/{}/{}/acknowledge",
+                input.warehouse_id, input.sku_id
+            ),
+            &wire::AcknowledgeStockAlert {
+                expected_episode_no: input.expected_episode_no,
+                expected_policy_version: input.expected_policy_version,
+                acknowledged_at: input.acknowledged_at,
+            },
+            &input.idempotency_key,
+        )
+        .await
+    }
+
+    async fn convert_purchase_suggestion(
+        &self,
+        input: ConvertPurchaseSuggestionInput,
+    ) -> Result<PurchaseRequestDraft, AppError> {
+        self.post_json_with_key(
+            &format!(
+                "/api/v1/purchase-suggestions/{}/convert",
+                input.suggestion_id
+            ),
+            &wire::ConvertPurchaseSuggestion {
+                warehouse_id: input.warehouse_id,
+                sku_id: input.sku_id,
+                supplier_id: input.supplier_id,
+                note: input.note,
+                converted_at: input.converted_at,
+            },
+            &input.idempotency_key,
+        )
+        .await
+    }
+
+    async fn get_purchase_request_draft(
+        &self,
+        draft_id: Uuid,
+    ) -> Result<PurchaseRequestDraft, AppError> {
+        self.get_json(&format!("/api/v1/purchase-request-drafts/{draft_id}"))
+            .await
     }
 
     async fn set_reel_frozen(
@@ -7493,6 +8652,10 @@ impl WorkspaceBackend for BusinessBackend {
             .await
     }
 
+    async fn list_all_quality_inspections(&self) -> Result<Vec<QualityInspection>, AppError> {
+        self.get_json("/api/v1/quality/inspections").await
+    }
+
     async fn list_quality_inspections(
         &self,
         reel_id: ReelId,
@@ -8155,6 +9318,59 @@ mod backend_rule_tests {
         assert_eq!(replay, first_reversal);
         assert_eq!(replay.payment_id, payment_id);
         assert!(!first_reversal.idempotency_key.is_empty());
+    }
+
+    #[test]
+    fn stock_planning_retries_preserve_cas_timestamp_and_key() {
+        let at = time::OffsetDateTime::from_unix_timestamp(1_767_225_600).unwrap();
+        let request = || AcknowledgeStockAlertInput {
+            warehouse_id: Uuid::from_u128(1),
+            sku_id: Uuid::from_u128(2),
+            expected_episode_no: 3,
+            expected_policy_version: 4,
+            acknowledged_at: at,
+            idempotency_key: String::new(),
+        };
+        let mut pending = PendingWrite::default();
+        let first = pending.prepare(request());
+        assert_eq!(pending.prepare(request()), first);
+        assert_eq!(pending.request().unwrap().expected_episode_no, 3);
+        assert_eq!(pending.request().unwrap().expected_policy_version, 4);
+        assert_eq!(pending.request().unwrap().acknowledged_at, at);
+        assert!(!first.idempotency_key.is_empty());
+    }
+
+    #[test]
+    fn stock_policy_wire_bodies_match_server_contract_without_identity_or_key() {
+        let at = time::OffsetDateTime::from_unix_timestamp(1_767_225_600).unwrap();
+        let refresh = serde_json::to_value(wire::RefreshStockPlanning { as_of: at }).unwrap();
+        assert_eq!(refresh.as_object().unwrap().len(), 1);
+        assert!(refresh["as_of"].is_string());
+        assert!(refresh.get("idempotency_key").is_none());
+        assert!(refresh.get("actor_user_id").is_none());
+
+        let convert = serde_json::to_value(wire::ConvertPurchaseSuggestion {
+            warehouse_id: Uuid::from_u128(1),
+            sku_id: Uuid::from_u128(2),
+            supplier_id: None,
+            note: Some("补货".into()),
+            converted_at: at,
+        })
+        .unwrap();
+        assert_eq!(
+            convert["warehouse_id"].as_str().unwrap(),
+            Uuid::from_u128(1).to_string()
+        );
+        assert_eq!(
+            convert["sku_id"].as_str().unwrap(),
+            Uuid::from_u128(2).to_string()
+        );
+        assert!(convert["converted_at"].is_string());
+        assert!(convert.get("suggestion_id").is_none());
+        assert!(convert.get("tenant_id").is_none());
+        assert!(convert.get("organization_id").is_none());
+        assert!(convert.get("actor_user_id").is_none());
+        assert!(convert.get("idempotency_key").is_none());
     }
 
     #[test]

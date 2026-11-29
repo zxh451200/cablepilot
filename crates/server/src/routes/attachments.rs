@@ -113,6 +113,26 @@ async fn require_source_scope(
                 order.id,
             )?;
         }
+        AttachmentSourceType::PurchaseOrder => {
+            let order = state
+                .purchase
+                .list_orders(state.company.tenant_id)
+                .await?
+                .into_iter()
+                .map(|(order, _)| order)
+                .find(|order| order.id == source_id)
+                .ok_or_else(|| AppError::NotFound(format!("采购订单 {source_id}")))?;
+            if order.organization_id != organization_id {
+                return Err(AppError::NotFound(format!("采购订单 {source_id}")).into());
+            }
+            require_object(
+                auth,
+                "purchase_order",
+                organization_id,
+                Some(order.warehouse_id),
+                order.id,
+            )?;
+        }
         AttachmentSourceType::GoodsReceipt => {
             let receipt = state
                 .purchase
@@ -404,7 +424,7 @@ pub async fn verify_hash(
 
 /// 严格标准 base64：仅 ASCII 字母/数字/+//，长度是 4 的倍数，padding 最多两位且
 /// 只能位于末尾，未使用的 pad bit 必须为零，从而保证同一字节串只有一种表示。
-fn decode_base64(input: &str) -> Result<Vec<u8>, ApiError> {
+pub(crate) fn decode_base64(input: &str) -> Result<Vec<u8>, ApiError> {
     if input.is_empty()
         || !input.len().is_multiple_of(4)
         || input.len() as u64 > MAX_BASE64_BYTES

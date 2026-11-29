@@ -8,6 +8,7 @@ use cablepilot_core::domain::identity::{permission, AuthContext, AuthorizationPo
 use cablepilot_core::domain::ids::new_id;
 use cablepilot_core::domain::master::Company;
 use cablepilot_core::domain::partner::PartnerType;
+use cablepilot_core::domain::purchase::{PurchaseOrder, PurchaseOrderStatus};
 use cablepilot_core::domain::sales::{ApprovalStatus, SalesOrder, SalesOrderStatus};
 use cablepilot_core::repository::Database;
 use cablepilot_core::services::attachment::{
@@ -118,11 +119,29 @@ pub async fn attachment_lifecycle_contract(db: Arc<dyn Database>) {
     let mut tx = db.begin().await.unwrap();
     tx.insert_sales_order(&order, &[]).await.unwrap();
     tx.commit().await.unwrap();
+    let purchase_order = PurchaseOrder {
+        id: new_id(),
+        tenant_id: company.tenant_id,
+        organization_id: company.organization_id,
+        document_no: "PO-ATTACHMENT".into(),
+        supplier_id: partner.id,
+        warehouse_id: warehouse.id,
+        document_date: "2026-11-25".into(),
+        status: PurchaseOrderStatus::Draft,
+        note: None,
+        version: 1,
+    };
+    let mut tx = db.begin().await.unwrap();
+    tx.insert_purchase_order(&purchase_order, &[])
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
     let mut tx = db.begin().await.unwrap();
     for (source_type, source_id) in [
         (AttachmentSourceType::ProductSku, sku.id),
         (AttachmentSourceType::BusinessPartner, partner.id),
         (AttachmentSourceType::SalesOrder, order.id),
+        (AttachmentSourceType::PurchaseOrder, purchase_order.id),
     ] {
         assert!(tx
             .attachment_source_exists(
@@ -312,6 +331,7 @@ pub async fn attachment_lifecycle_contract(db: Arc<dyn Database>) {
         (AttachmentSourceType::ProductSku, sku.id),
         (AttachmentSourceType::BusinessPartner, partner.id),
         (AttachmentSourceType::SalesOrder, order.id),
+        (AttachmentSourceType::PurchaseOrder, purchase_order.id),
     ] {
         assert!(!tx
             .attachment_source_exists(

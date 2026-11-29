@@ -968,7 +968,7 @@ async fn printing_http_rejects_wrong_unknown_cross_organization_and_unsupported_
             "sales_quote",
             server.delivery_id,
             server.delivery_version,
-            422,
+            404,
         ),
     ] {
         let response = request(

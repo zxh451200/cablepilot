@@ -394,6 +394,16 @@ async fn storage_lifecycles_postgres() {
 }
 
 #[tokio::test]
+async fn reel_event_location_scope_contract_postgres() {
+    let Ok(url) = std::env::var("CABLEPILOT_TEST_DATABASE_URL") else {
+        eprintln!("跳过：未设置 CABLEPILOT_TEST_DATABASE_URL");
+        return;
+    };
+    let db = Arc::new(PostgresDatabase::connect(&url).await.unwrap());
+    common::reel_event_location_scope_contract(db).await;
+}
+
+#[tokio::test]
 async fn print_jobs_read_isolation_and_filters_contract_postgres() {
     let Ok(url) = std::env::var("CABLEPILOT_TEST_DATABASE_URL") else {
         eprintln!("跳过：未设置 CABLEPILOT_TEST_DATABASE_URL");
@@ -421,6 +431,16 @@ async fn attachment_lifecycle_contract_postgres() {
     };
     let db = Arc::new(PostgresDatabase::connect(&url).await.unwrap());
     common::attachment_lifecycle_contract(db).await;
+}
+
+#[tokio::test]
+async fn import_lifecycle_contract_postgres() {
+    let Ok(url) = std::env::var("CABLEPILOT_TEST_DATABASE_URL") else {
+        eprintln!("跳过：未设置 CABLEPILOT_TEST_DATABASE_URL，未执行 PostgreSQL 导入契约验证");
+        return;
+    };
+    let db = Arc::new(PostgresDatabase::connect(&url).await.unwrap());
+    common::import_lifecycle_contract(db).await;
 }
 
 #[tokio::test]

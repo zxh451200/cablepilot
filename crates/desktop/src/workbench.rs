@@ -7,16 +7,19 @@ use crate::app::CablePilotApp;
 use crate::backend::{MobilePairingInfo, WorkspaceAccess, WorkspaceBackend, WorkspaceData};
 use crate::theme::{self, color};
 use crate::views::{
-    ai, cut, cut_plan, finance, fulfillment, invoices, issue_whole, locations, partners, printing,
-    purchase, quality, quotes, receive, reel_trace, reports, reserve, returns, sales, settings,
-    shipments, skus, transfers, users,
+    ai, attachments, cut, cut_plan, finance, fulfillment, import, invoices, issue_whole, locations,
+    opening_stock, partners, printing, purchase, quality, quotes, receive, reel_trace, reports,
+    reserve, returns, sales, settings, shipments, skus, stock_policy, task_center, transfers,
+    users,
 };
+use cablepilot_core::domain::attachment::AttachmentSourceType;
 use cablepilot_core::domain::identity::permission;
 use cablepilot_core::domain::master::{Company, Sku, Warehouse};
 use cablepilot_core::domain::partner::BusinessPartner;
 use cablepilot_core::domain::purchase::{
     GoodsReceipt, GoodsReceiptLine, PurchaseOrder, PurchaseOrderLine,
 };
+use cablepilot_core::domain::quality::QualityInspection;
 use cablepilot_core::domain::quote::{SalesQuote, SalesQuoteLine};
 use cablepilot_core::domain::reel::CableReel;
 use cablepilot_core::domain::reservation::StockReservation;
@@ -65,6 +68,8 @@ pub enum Tab {
     Transfers,
     /// 货架、库位与同仓盘号移库。
     Locations,
+    /// 安全库存、补货策略、告警与采购申请草稿。
+    StockPolicy,
     /// 商品资料。
     Skus,
     /// 客户与供应商。
@@ -109,6 +114,7 @@ impl Tab {
             Tab::Quality => "质量检查",
             Tab::Transfers => "仓库调拨",
             Tab::Locations => "库位移库",
+            Tab::StockPolicy => "安全库存",
             Tab::Skus => "商品资料",
             Tab::Partners => "客户供应商",
             Tab::Purchase => "采购管理",
@@ -126,7 +132,7 @@ impl Tab {
         }
     }
 
-    pub fn all() -> [Tab; 25] {
+    pub fn all() -> [Tab; 26] {
         [
             Tab::Reels,
             Tab::Receive,
@@ -139,6 +145,7 @@ impl Tab {
             Tab::Quality,
             Tab::Transfers,
             Tab::Locations,
+            Tab::StockPolicy,
             Tab::Skus,
             Tab::Partners,
             Tab::Purchase,
@@ -162,6 +169,7 @@ impl Tab {
             | Tab::Trace
             | Tab::Quality
             | Tab::Locations
+            | Tab::StockPolicy
             | Tab::Skus
             | Tab::Shipments => Some(permission::INVENTORY_VIEW),
             Tab::Receive | Tab::Transfers => Some(permission::INVENTORY_RECEIVE),
@@ -184,7 +192,7 @@ impl Tab {
 
     fn data_module(self) -> &'static str {
         match self {
-            Tab::Reels | Tab::Trace | Tab::Quality | Tab::Locations => "reels",
+            Tab::Reels | Tab::Trace | Tab::Quality | Tab::Locations | Tab::StockPolicy => "reels",
             Tab::Receive | Tab::Cut | Tab::IssueWhole | Tab::Fulfillment | Tab::CutPlan => "reels",
             Tab::Reserve => "reservations",
             Tab::Transfers => "transfers",
@@ -247,6 +255,7 @@ impl Tab {
             Tab::Quality => IconName::ShieldCheck,
             Tab::Transfers => IconName::Package,
             Tab::Locations => IconName::HardDrive,
+            Tab::StockPolicy => IconName::ShieldCheck,
             Tab::Skus => IconName::FileText,
             Tab::Partners => IconName::Users,
             Tab::Purchase => IconName::ShoppingCart,
@@ -284,6 +293,7 @@ pub struct Workbench {
     pub purchase_orders: Vec<(PurchaseOrder, Vec<PurchaseOrderLine>)>,
     pub goods_receipts: Vec<(GoodsReceipt, Vec<GoodsReceiptLine>)>,
     pub sales_quotes: Vec<(SalesQuote, Vec<SalesQuoteLine>)>,
+    pub quality_inspections: Vec<QualityInspection>,
     pub sales_orders: Vec<(SalesOrder, Vec<SalesOrderLine>)>,
     pub shipments: Vec<ShipmentState>,
     pub order_reservations: Vec<StockReservation>,
@@ -314,6 +324,9 @@ pub struct Workbench {
     pub reserve: reserve::ReserveForm,
     pub trace: reel_trace::TraceForm,
     pub sku_form: skus::SkuForm,
+    pub import_panel: import::ImportPanel,
+    pub opening_stock: opening_stock::OpeningStockPanel,
+    pub task_center: task_center::TaskCenter,
     pub partner_form: partners::PartnerForm,
     pub purchase_form: purchase::PurchaseForm,
     pub quote_form: quotes::QuotesForm,
@@ -325,6 +338,7 @@ pub struct Workbench {
     pub users_form: users::UsersForm,
     pub transfers_form: transfers::TransfersForm,
     pub locations_form: locations::LocationsForm,
+    pub stock_form: stock_policy::StockPolicyForm,
     pub quality_form: quality::QualityForm,
     pub fulfillment_form: fulfillment::FulfillmentForm,
     pub ai_form: ai::AiForm,
@@ -335,6 +349,19 @@ pub struct Workbench {
 }
 
 impl Workbench {
+    /// 附件面板按来源类型保留独立状态，避免订单与商品复用同一份待重试请求。
+    pub fn attachment_panel_mut(
+        &mut self,
+        source_type: AttachmentSourceType,
+    ) -> &mut attachments::AttachmentPanel {
+        match source_type {
+            AttachmentSourceType::ProductSku => &mut self.sku_form.attachments,
+            AttachmentSourceType::SalesOrder => &mut self.sales_form.attachments,
+            AttachmentSourceType::PurchaseOrder => &mut self.purchase_form.attachments,
+            _ => unreachable!("当前附件面板仅接入商品、销售订单和采购订单"),
+        }
+    }
+
     pub fn new(
         runtime: Handle,
         backend: Arc<dyn WorkspaceBackend>,
@@ -360,6 +387,7 @@ impl Workbench {
             purchase_orders: data.purchase_orders,
             goods_receipts: data.goods_receipts,
             sales_quotes: data.sales_quotes,
+            quality_inspections: data.quality_inspections,
             sales_orders: data.sales_orders,
             shipments: data.shipments,
             order_reservations: data.order_reservations,
@@ -385,6 +413,9 @@ impl Workbench {
             reserve: reserve::ReserveForm::default(),
             trace: reel_trace::TraceForm::default(),
             sku_form: skus::SkuForm::default(),
+            import_panel: import::ImportPanel::default(),
+            opening_stock: opening_stock::OpeningStockPanel::default(),
+            task_center: task_center::TaskCenter::default(),
             partner_form: partners::PartnerForm::default(),
             purchase_form: purchase::PurchaseForm::default(),
             quote_form: quotes::QuotesForm::default(),
@@ -396,6 +427,7 @@ impl Workbench {
             users_form: users::UsersForm::default(),
             transfers_form: transfers::TransfersForm::default(),
             locations_form: locations::LocationsForm::default(),
+            stock_form: stock_policy::StockPolicyForm::default(),
             quality_form: quality::QualityForm::default(),
             fulfillment_form: fulfillment::FulfillmentForm::default(),
             ai_form: ai::AiForm::default(),
@@ -421,6 +453,7 @@ impl Workbench {
                 self.purchase_orders = data.purchase_orders;
                 self.goods_receipts = data.goods_receipts;
                 self.sales_quotes = data.sales_quotes;
+                self.quality_inspections = data.quality_inspections;
                 self.sales_orders = data.sales_orders;
                 self.shipments = data.shipments;
                 self.order_reservations = data.order_reservations;
@@ -434,6 +467,7 @@ impl Workbench {
                 self.access = data.access.clone();
                 self.invoice_form.invalidate();
                 self.printing_form.invalidate();
+                self.stock_form.invalidate();
                 self.open_tabs.retain(|tab| tab.is_available(&data.access));
                 if self.open_tabs.is_empty() {
                     self.open_tabs.push(Tab::Settings);
@@ -483,6 +517,7 @@ impl Workbench {
         self.sku_form.ensure(window, cx);
         self.transfers_form.ensure(window, cx);
         self.locations_form.ensure(window, cx);
+        self.stock_form.ensure(window, cx);
         self.quality_form.ensure(window, cx);
         self.fulfillment_form.ensure(window, cx);
         self.shipment_form.ensure(window, cx);
@@ -542,6 +577,7 @@ pub fn render(
             Tab::Quality => quality::render(app, window, cx),
             Tab::Transfers => transfers::render(app, window, cx),
             Tab::Locations => locations::render(app, window, cx),
+            Tab::StockPolicy => stock_policy::render(app, window, cx),
             Tab::Skus => skus::render(app, window, cx),
             Tab::Partners => partners::render(app, window, cx),
             Tab::Purchase => purchase::render(app, window, cx),
@@ -576,6 +612,7 @@ pub fn render(
                 Tab::Quality,
                 Tab::Transfers,
                 Tab::Locations,
+                Tab::StockPolicy,
             ],
             current,
             &access,
@@ -791,19 +828,26 @@ pub fn render(
         .flex_col()
         .bg(color(theme::BACKGROUND))
         .child(alerts);
-    content_area = if current == Tab::Reels || current == Tab::Invoices {
-        content_area
-            .overflow_hidden()
-            .child(div().flex_1().min_h_0().child(content))
-    } else {
-        content_area
-            .overflow_y_scroll()
-            .px_3()
-            .py_2()
-            .child(content)
-    };
+    content_area =
+        if current == Tab::Reels || current == Tab::Invoices || current == Tab::StockPolicy {
+            content_area
+                .overflow_hidden()
+                .child(div().flex_1().min_h_0().child(content))
+        } else {
+            content_area
+                .overflow_y_scroll()
+                .px_3()
+                .py_2()
+                .child(content)
+        };
 
-    let statusbar = StatusBar::new()
+    let task_drawer = task_center::render(app, cx);
+    let wb = app.workbench.as_mut().expect("工作台未初始化");
+    let can_import = access.can("master.sku.manage");
+    let can_background = access.can("report.view");
+    let active_tasks = wb.task_center.active_count(can_import, can_background);
+    let task_center_open = wb.task_center.open && (can_import || can_background);
+    let mut statusbar = StatusBar::new()
         .h(px(24.))
         .flex_shrink_0()
         .px_1()
@@ -815,7 +859,27 @@ pub fn render(
         })
         .left(format!("仓库：{warehouse}"))
         .left(format!("商品 {sku_count} · 盘号 {reel_count}"))
-        .left(format!("用户：{display_name}"))
+        .left(format!("用户：{display_name}"));
+    if can_import || can_background {
+        statusbar = statusbar.right(
+            Button::new("toggle-task-center")
+                .label(if active_tasks > 0 {
+                    format!("任务中心 ({active_tasks})")
+                } else {
+                    "任务中心".into()
+                })
+                .xsmall()
+                .compact()
+                .ghost()
+                .tooltip("查看导入与后台任务")
+                .on_click(cx.listener(|app, _, _, cx| {
+                    let wb = app.workbench.as_mut().unwrap();
+                    wb.task_center.open = !wb.task_center.open;
+                    cx.notify();
+                })),
+        );
+    }
+    let statusbar = statusbar
         .right("F5 刷新 · Ctrl+K 搜索 · Ctrl+Tab 切换标签")
         .right(format!("CablePilot {}", env!("CARGO_PKG_VERSION")));
 
@@ -843,6 +907,10 @@ pub fn render(
                         .child(content_area),
                 ),
         )
+        .when(task_center_open, |view| {
+            view.bg(color(theme::SURFACE_MUTED))
+        })
+        .child(task_drawer)
         .child(statusbar)
         .into_any_element()
 }
@@ -1106,6 +1174,23 @@ mod tests {
         let mut no_permission = access;
         no_permission.permissions.clear();
         assert!(!Tab::Locations.is_available(&no_permission));
+    }
+
+    #[test]
+    fn stock_policy_tab_requires_inventory_view_and_reels_module() {
+        let access = WorkspaceAccess {
+            display_name: "安全库存查看员".into(),
+            permissions: vec![permission::INVENTORY_VIEW.into()],
+            unavailable_modules: Vec::new(),
+        };
+        assert!(Tab::StockPolicy.is_available(&access));
+        assert_eq!(Tab::StockPolicy.label(), "安全库存");
+        let mut blocked = access.clone();
+        blocked.unavailable_modules.push("reels".into());
+        assert!(!Tab::StockPolicy.is_available(&blocked));
+        let mut no_permission = access;
+        no_permission.permissions.clear();
+        assert!(!Tab::StockPolicy.is_available(&no_permission));
     }
 
     #[test]

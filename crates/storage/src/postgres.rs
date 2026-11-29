@@ -9,6 +9,7 @@ use async_trait::async_trait;
 use cablepilot_core::domain::attachment::{
     Attachment, AttachmentAcl, AttachmentObjectKey, AttachmentSourceType, AttachmentVisibility,
 };
+use cablepilot_core::domain::background::{BackgroundJob, BackgroundJobLease, BackgroundJobStatus};
 use cablepilot_core::domain::finance::{FinancePayment, FinancePaymentStatus, PaymentAllocation};
 use cablepilot_core::domain::fulfillment::{
     FulfillmentDeliveryLine, FulfillmentPlan, FulfillmentPlanLine, FulfillmentPlanStatus,
@@ -19,7 +20,8 @@ use cablepilot_core::domain::identity::{
     permission, AccessEffect, AuthContext, AuthorizationPolicy, DataScopeRule, FieldPermissionRule,
     ManagedUser, Role, ScopeType, SessionInfo, SessionKind, UserAccount, UserStatus,
 };
-use cablepilot_core::domain::ids::{DocumentId, OrganizationId, TenantId};
+use cablepilot_core::domain::ids::{DocumentId, OrganizationId, TenantId, UserId};
+use cablepilot_core::domain::import::{ImportJob, ImportRow, ImportStatus, ImportTarget};
 use cablepilot_core::domain::inventory::{
     BalanceKey, InventoryBalance, LedgerEntry, MovementKind, SourceDocumentType, SourceRef,
     TransferOrder, TransferOrderLine, TransferOrderStatus,
@@ -28,6 +30,8 @@ use cablepilot_core::domain::location::{
     ReelLocationMove, ReelLocationMoveStatus, WarehouseLocation, WarehouseLocationId, WarehouseRack,
 };
 use cablepilot_core::domain::master::{Company, Sku, SkuStatus, Warehouse};
+use cablepilot_core::domain::opening_stock::{OpeningStockBatch, OpeningStockLine};
+use cablepilot_core::domain::outbox::{OutboxLease, OutboxMetadata, OutboxStats};
 use cablepilot_core::domain::partner::{
     BusinessPartner, PartnerContact, PartnerStatus, PartnerType,
 };
@@ -70,6 +74,12 @@ use sqlx::PgPool;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+#[path = "background_postgres.rs"]
+mod background_postgres;
+#[path = "import_postgres.rs"]
+mod import_postgres;
+#[path = "opening_stock_postgres.rs"]
+mod opening_stock_postgres;
 #[path = "stock_policy_postgres.rs"]
 mod stock_policy_postgres;
 
@@ -2850,6 +2860,10 @@ pub struct PostgresDatabase {
 }
 
 impl PostgresDatabase {
+    pub fn knowledge_store(&self) -> crate::PostgresKnowledgeStore {
+        crate::PostgresKnowledgeStore::new(self.pool.clone())
+    }
+
     /// 连接数据库并执行建表迁移。
     /// `url` 例如 `postgres://cablepilot:密码@127.0.0.1/cablepilot`。
     pub async fn connect(url: &str) -> Result<PostgresDatabase, AppError> {
@@ -2871,9 +2885,108 @@ impl PostgresDatabase {
 
 #[async_trait]
 impl Database for PostgresDatabase {
+    fn knowledge_store(
+        &self,
+    ) -> Option<std::sync::Arc<dyn cablepilot_core::services::knowledge::KnowledgeStore>> {
+        Some(std::sync::Arc::new(self.knowledge_store()))
+    }
+
     async fn begin(&self) -> Result<Box<dyn Transaction>, AppError> {
         let tx = self.pool.begin().await.map_err(db_err)?;
         Ok(Box::new(PostgresTransaction { tx }))
+    }
+
+    async fn get_import_job(
+        &self,
+        tenant_id: TenantId,
+        organization_id: OrganizationId,
+        import_job_id: DocumentId,
+    ) -> Result<Option<ImportJob>, AppError> {
+        PostgresDatabase::get_import_job(self, tenant_id, organization_id, import_job_id).await
+    }
+
+    async fn list_import_jobs(
+        &self,
+        tenant_id: TenantId,
+        organization_id: OrganizationId,
+        status: Option<ImportStatus>,
+        target_type: Option<ImportTarget>,
+        limit: i64,
+    ) -> Result<Vec<ImportJob>, AppError> {
+        PostgresDatabase::list_import_jobs(
+            self,
+            tenant_id,
+            organization_id,
+            status,
+            target_type,
+            limit,
+        )
+        .await
+    }
+
+    async fn list_import_rows(
+        &self,
+        tenant_id: TenantId,
+        organization_id: OrganizationId,
+        import_job_id: DocumentId,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Vec<ImportRow>, AppError> {
+        PostgresDatabase::list_import_rows(
+            self,
+            tenant_id,
+            organization_id,
+            import_job_id,
+            limit,
+            offset,
+        )
+        .await
+    }
+
+    async fn get_opening_stock_batch(
+        &self,
+        tenant_id: TenantId,
+        organization_id: OrganizationId,
+        batch_id: DocumentId,
+    ) -> Result<Option<OpeningStockBatch>, AppError> {
+        PostgresDatabase::get_opening_stock_batch(self, tenant_id, organization_id, batch_id).await
+    }
+
+    async fn find_opening_stock_batch_by_idempotency(
+        &self,
+        tenant_id: TenantId,
+        organization_id: OrganizationId,
+        idempotency_key: &str,
+    ) -> Result<Option<OpeningStockBatch>, AppError> {
+        PostgresDatabase::find_opening_stock_batch_by_idempotency(
+            self,
+            tenant_id,
+            organization_id,
+            idempotency_key,
+        )
+        .await
+    }
+
+    async fn list_opening_stock_batches(
+        &self,
+        tenant_id: TenantId,
+        organization_id: OrganizationId,
+        limit: i64,
+    ) -> Result<Vec<OpeningStockBatch>, AppError> {
+        PostgresDatabase::list_opening_stock_batches(self, tenant_id, organization_id, limit).await
+    }
+
+    async fn list_opening_stock_lines(
+        &self,
+        tenant_id: TenantId,
+        organization_id: OrganizationId,
+        batch_id: DocumentId,
+    ) -> Result<Vec<OpeningStockLine>, AppError> {
+        PostgresDatabase::list_opening_stock_lines(self, tenant_id, organization_id, batch_id).await
+    }
+
+    async fn list_reel_codes(&self, tenant_id: TenantId) -> Result<Vec<String>, AppError> {
+        PostgresDatabase::list_reel_codes(self, tenant_id).await
     }
 
     async fn find_idempotency_record(
@@ -3233,6 +3346,26 @@ impl Database for PostgresDatabase {
         .bind(tenant_id)
         .bind(organization_id)
         .bind(reel_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_err)?;
+        rows.into_iter()
+            .map(QualityInspectionRow::into_inspection)
+            .collect()
+    }
+
+    async fn list_quality_inspections_for_organization(
+        &self,
+        tenant_id: Uuid,
+        organization_id: Uuid,
+    ) -> Result<Vec<QualityInspection>, AppError> {
+        let rows: Vec<QualityInspectionRow> = sqlx::query_as(
+            "SELECT id, tenant_id, organization_id, reel_id, status, reason, submitted_by, submitted_at, \
+             decision_reason, scrap_disposition, approved_by, decided_at, version FROM quality_inspections \
+             WHERE tenant_id = $1 AND organization_id = $2 ORDER BY submitted_at DESC, id",
+        )
+        .bind(tenant_id)
+        .bind(organization_id)
         .fetch_all(&self.pool)
         .await
         .map_err(db_err)?;
@@ -4324,6 +4457,149 @@ impl Database for PostgresDatabase {
     ) -> Result<Vec<PickScanEvent>, AppError> {
         load_pick_scan_events(&self.pool, tenant_id, task_id).await
     }
+
+    async fn claim_outbox_events(
+        &self,
+        tenant_id: TenantId,
+        event_types: &[String],
+        lease_token: Uuid,
+        lease_until: OffsetDateTime,
+        now: OffsetDateTime,
+        limit: i64,
+    ) -> Result<Vec<OutboxLease>, AppError> {
+        PostgresDatabase::claim_outbox_events(
+            self,
+            tenant_id,
+            event_types,
+            lease_token,
+            lease_until,
+            now,
+            limit,
+        )
+        .await
+    }
+
+    async fn acknowledge_outbox_event(
+        &self,
+        event_id: Uuid,
+        lease_token: Uuid,
+        now: OffsetDateTime,
+    ) -> Result<bool, AppError> {
+        PostgresDatabase::acknowledge_outbox_event(self, event_id, lease_token, now).await
+    }
+
+    async fn retry_outbox_event(
+        &self,
+        event_id: Uuid,
+        lease_token: Uuid,
+        now: OffsetDateTime,
+        next_attempt_at: OffsetDateTime,
+        error: &str,
+        retryable: bool,
+    ) -> Result<bool, AppError> {
+        PostgresDatabase::retry_outbox_event(
+            self,
+            event_id,
+            lease_token,
+            now,
+            next_attempt_at,
+            error,
+            retryable,
+        )
+        .await
+    }
+
+    async fn outbox_stats(&self, tenant_id: TenantId) -> Result<OutboxStats, AppError> {
+        PostgresDatabase::outbox_stats(self, tenant_id).await
+    }
+
+    async fn get_background_job(
+        &self,
+        tenant_id: TenantId,
+        organization_id: OrganizationId,
+        job_id: DocumentId,
+    ) -> Result<Option<BackgroundJob>, AppError> {
+        PostgresDatabase::get_background_job(self, tenant_id, organization_id, job_id).await
+    }
+
+    async fn list_background_jobs(
+        &self,
+        tenant_id: TenantId,
+        organization_id: OrganizationId,
+        status: Option<BackgroundJobStatus>,
+        limit: i64,
+    ) -> Result<Vec<BackgroundJob>, AppError> {
+        PostgresDatabase::list_background_jobs(self, tenant_id, organization_id, status, limit)
+            .await
+    }
+
+    async fn find_background_job_by_idempotency(
+        &self,
+        tenant_id: TenantId,
+        organization_id: OrganizationId,
+        created_by: UserId,
+        kind: &str,
+        idempotency_key: &str,
+    ) -> Result<Option<BackgroundJob>, AppError> {
+        PostgresDatabase::find_background_job_by_idempotency(
+            self,
+            tenant_id,
+            organization_id,
+            created_by,
+            kind,
+            idempotency_key,
+        )
+        .await
+    }
+
+    async fn list_expired_background_jobs(
+        &self,
+        tenant_id: TenantId,
+        now: OffsetDateTime,
+        limit: i64,
+    ) -> Result<Vec<BackgroundJob>, AppError> {
+        PostgresDatabase::list_expired_background_jobs(self, tenant_id, now, limit).await
+    }
+
+    async fn claim_background_jobs(
+        &self,
+        tenant_id: TenantId,
+        kind: &str,
+        lease_token: Uuid,
+        lease_until: OffsetDateTime,
+        now: OffsetDateTime,
+        limit: i64,
+    ) -> Result<Vec<BackgroundJobLease>, AppError> {
+        PostgresDatabase::claim_background_jobs(
+            self,
+            tenant_id,
+            kind,
+            lease_token,
+            lease_until,
+            now,
+            limit,
+        )
+        .await
+    }
+
+    async fn renew_background_job(
+        &self,
+        tenant_id: TenantId,
+        organization_id: OrganizationId,
+        job_id: DocumentId,
+        lease_token: Uuid,
+        lease_until: OffsetDateTime,
+    ) -> Result<bool, AppError> {
+        PostgresDatabase::renew_background_job(
+            self,
+            tenant_id,
+            organization_id,
+            job_id,
+            lease_token,
+            lease_until,
+        )
+        .await
+    }
 }
 
 // ---------- 身份生命周期存储 ----------
@@ -5028,6 +5304,152 @@ impl IdentityTransaction for PostgresTransaction {
 
 #[async_trait]
 impl Transaction for PostgresTransaction {
+    async fn append_outbox_with_metadata(
+        &mut self,
+        event: &OutboxEvent,
+        metadata: &OutboxMetadata,
+    ) -> Result<(), AppError> {
+        PostgresTransaction::append_outbox_with_metadata(self, event, metadata).await
+    }
+
+    async fn insert_background_job(&mut self, job: &BackgroundJob) -> Result<(), AppError> {
+        PostgresTransaction::insert_background_job(self, job).await
+    }
+
+    async fn lock_background_job(
+        &mut self,
+        tenant_id: TenantId,
+        organization_id: OrganizationId,
+        job_id: DocumentId,
+    ) -> Result<Option<BackgroundJob>, AppError> {
+        PostgresTransaction::lock_background_job(self, tenant_id, organization_id, job_id).await
+    }
+
+    async fn update_background_job(
+        &mut self,
+        job: &BackgroundJob,
+        expected_version: i64,
+        expected_lease_token: Option<Uuid>,
+    ) -> Result<(), AppError> {
+        PostgresTransaction::update_background_job(
+            self,
+            job,
+            expected_version,
+            expected_lease_token,
+        )
+        .await
+    }
+
+    async fn insert_sku_if_absent(&mut self, sku: &Sku) -> Result<bool, AppError> {
+        PostgresTransaction::insert_sku_if_absent(self, sku).await
+    }
+
+    async fn insert_import_job(&mut self, job: &ImportJob) -> Result<(), AppError> {
+        PostgresTransaction::insert_import_job(self, job).await
+    }
+
+    async fn lock_import_job(
+        &mut self,
+        tenant_id: TenantId,
+        organization_id: OrganizationId,
+        import_job_id: DocumentId,
+    ) -> Result<Option<ImportJob>, AppError> {
+        PostgresTransaction::lock_import_job(self, tenant_id, organization_id, import_job_id).await
+    }
+
+    async fn update_import_job(
+        &mut self,
+        job: &ImportJob,
+        expected_version: i64,
+    ) -> Result<(), AppError> {
+        PostgresTransaction::update_import_job(self, job, expected_version).await
+    }
+
+    async fn replace_import_rows(
+        &mut self,
+        import_job_id: DocumentId,
+        rows: &[ImportRow],
+    ) -> Result<(), AppError> {
+        PostgresTransaction::replace_import_rows(self, import_job_id, rows).await
+    }
+
+    async fn update_import_rows(
+        &mut self,
+        import_job_id: DocumentId,
+        rows: &[ImportRow],
+    ) -> Result<(), AppError> {
+        PostgresTransaction::update_import_rows(self, import_job_id, rows).await
+    }
+
+    async fn lock_opening_stock_batch(
+        &mut self,
+        tenant_id: TenantId,
+        organization_id: OrganizationId,
+        batch_id: DocumentId,
+    ) -> Result<Option<OpeningStockBatch>, AppError> {
+        PostgresTransaction::lock_opening_stock_batch(self, tenant_id, organization_id, batch_id)
+            .await
+    }
+
+    async fn insert_opening_stock_batch(
+        &mut self,
+        batch: &OpeningStockBatch,
+    ) -> Result<(), AppError> {
+        PostgresTransaction::insert_opening_stock_batch(self, batch).await
+    }
+
+    async fn update_opening_stock_batch(
+        &mut self,
+        batch: &OpeningStockBatch,
+        expected_version: i64,
+    ) -> Result<(), AppError> {
+        PostgresTransaction::update_opening_stock_batch(self, batch, expected_version).await
+    }
+
+    async fn insert_opening_stock_lines(
+        &mut self,
+        lines: &[OpeningStockLine],
+    ) -> Result<(), AppError> {
+        PostgresTransaction::insert_opening_stock_lines(self, lines).await
+    }
+
+    async fn update_opening_stock_lines(
+        &mut self,
+        lines: &[OpeningStockLine],
+    ) -> Result<(), AppError> {
+        PostgresTransaction::update_opening_stock_lines(self, lines).await
+    }
+
+    async fn list_opening_stock_lines_in_transaction(
+        &mut self,
+        batch_id: DocumentId,
+    ) -> Result<Vec<OpeningStockLine>, AppError> {
+        PostgresTransaction::list_opening_stock_lines_in_transaction(self, batch_id).await
+    }
+
+    async fn opening_stock_file_posted(
+        &mut self,
+        tenant_id: TenantId,
+        organization_id: OrganizationId,
+        file_sha256: &str,
+    ) -> Result<bool, AppError> {
+        PostgresTransaction::opening_stock_file_posted(
+            self,
+            tenant_id,
+            organization_id,
+            file_sha256,
+        )
+        .await
+    }
+
+    async fn opening_stock_reel_code_exists(
+        &mut self,
+        tenant_id: TenantId,
+        reel_code: &str,
+    ) -> Result<bool, AppError> {
+        PostgresTransaction::opening_stock_reel_code_exists(self, tenant_id, reel_code).await
+    }
+
     async fn claim_idempotency(
         &mut self,
         tenant_id: Uuid,
@@ -5123,6 +5545,10 @@ impl Transaction for PostgresTransaction {
             ),
             AttachmentSourceType::SalesOrder => (
                 "SELECT EXISTS(SELECT 1 FROM sales_orders WHERE tenant_id = $1 AND organization_id = $2 AND id = $3)",
+                true,
+            ),
+            AttachmentSourceType::PurchaseOrder => (
+                "SELECT EXISTS(SELECT 1 FROM purchase_orders WHERE tenant_id = $1 AND organization_id = $2 AND id = $3)",
                 true,
             ),
             AttachmentSourceType::GoodsReceipt => (

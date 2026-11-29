@@ -4,6 +4,7 @@ mod attachment;
 mod finance;
 mod fulfillment;
 mod identity;
+mod import;
 #[allow(dead_code)]
 mod location;
 mod print;
@@ -29,8 +30,9 @@ pub use fulfillment::{
     fulfillment_lifecycle_contract, fulfillment_review_guard_contract,
 };
 pub use identity::identity_role_governance_contract;
+pub use import::import_lifecycle_contract;
 #[allow(unused_imports)]
-pub use location::sqlite_location_storage_contract;
+pub use location::{reel_event_location_scope_contract, sqlite_location_storage_contract};
 pub use print::{
     print_jobs_cas_snapshot_and_rollback_contract, print_jobs_read_isolation_and_filters_contract,
 };

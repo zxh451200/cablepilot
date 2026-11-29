@@ -10,9 +10,12 @@ mod finance;
 mod fulfillment;
 mod health;
 mod identity;
+mod import;
 mod inventory;
 mod invoices;
+mod jobs;
 mod mobile;
+mod opening_stock;
 mod partners;
 mod printing;
 mod purchase;
@@ -34,12 +37,16 @@ use cablepilot_core::domain::identity::AuthContext;
 use cablepilot_core::domain::ids::{OrganizationId, WarehouseId};
 use cablepilot_core::domain::reel::CableReel;
 use cablepilot_core::repository::Database;
-use cablepilot_core::services::StockPlanningService;
+use cablepilot_core::services::{
+    BackgroundService, ImportService, OpeningStockService, OutboxWorker, StockPlanningService,
+};
 use cablepilot_core::AppError;
 use serde::Serialize;
 use serde_json::Value;
 use std::sync::Arc;
 use uuid::Uuid;
+
+pub use export::ExportJobHandler;
 
 pub(super) fn require_organization(
     auth: &AuthContext,
@@ -265,16 +272,16 @@ pub(super) fn redact_document_sensitive(value: Value, auth: &AuthContext) -> Val
 }
 
 pub fn router(state: AppState) -> Router {
-    build_router(state, None)
+    build_router(state, None).expect("default storage router must initialize")
 }
 
 /// 生产入口显式注入仓储；货架和库位列表需要直接读取仓储契约。
 /// 保留 [`router`] 供既有嵌入方使用，新 WMS 路由应使用本函数。
 pub fn router_with_database(state: AppState, database: Arc<dyn Database>) -> Router {
-    build_router(state, Some(database))
+    build_router(state, Some(database)).expect("database router must initialize")
 }
 
-fn build_router(state: AppState, database: Option<Arc<dyn Database>>) -> Router {
+fn build_router(state: AppState, database: Option<Arc<dyn Database>>) -> Result<Router, AppError> {
     // 除登录外全部要求 Bearer 令牌（会话令牌或引导令牌），并由各路由声明权限点。
     let protected = Router::new()
         .route(
@@ -304,6 +311,34 @@ fn build_router(state: AppState, database: Option<Arc<dyn Database>>) -> Router 
         .route("/reel-location-moves/{id}", get(inventory::get_move))
         .route("/reel-location-moves/{id}/post", post(inventory::post_move))
         .route("/skus", get(skus::list).post(skus::create))
+        .route(
+            "/imports",
+            get(import::list)
+                .post(import::upload)
+                .route_layer(import::body_limit()),
+        )
+        .route("/imports/{id}", get(import::get))
+        .route("/imports/{id}/rows", get(import::rows))
+        .route("/imports/{id}/mapping", post(import::map))
+        .route("/imports/{id}/validate", post(import::validate))
+        .route("/imports/{id}/commit", post(import::commit))
+        .route("/imports/{id}/cancel", post(import::cancel))
+        .route("/imports/{id}/retry", post(import::retry))
+        .route(
+            "/opening-stock",
+            get(opening_stock::list)
+                .post(opening_stock::create)
+                .route_layer(opening_stock::body_limit()),
+        )
+        .route("/opening-stock/{id}", get(opening_stock::get))
+        .route("/opening-stock/{id}/approve", post(opening_stock::approve))
+        .route("/opening-stock/{id}/post", post(opening_stock::post))
+        .route("/opening-stock/{id}/cancel", post(opening_stock::cancel))
+        .route("/jobs", get(jobs::list))
+        .route("/jobs/{id}", get(jobs::get))
+        .route("/jobs/{id}/cancel", post(jobs::cancel))
+        .route("/jobs/{id}/retry", post(jobs::retry))
+        .route("/outbox/stats", get(jobs::outbox_stats))
         .route("/skus/{id}", get(skus::get).patch(skus::update))
         .route("/skus/{id}/status", post(skus::update_status))
         .route(
@@ -625,9 +660,16 @@ fn build_router(state: AppState, database: Option<Arc<dyn Database>>) -> Router 
         )
         .route("/ai/tools", get(ai::list_tools))
         .route("/ai/tools/invoke", post(ai::invoke_tool))
+        .route("/ai/provider", get(ai::provider_status))
+        .route("/ai/chat", post(ai::chat))
+        .route("/ai/knowledge", post(ai::index_knowledge))
+        .route("/ai/knowledge/search", get(ai::search_knowledge))
+        .route("/ai/grounded-chat", post(ai::grounded_chat))
+        .route("/ai/evaluations", post(ai::evaluate))
         .route("/export/skus", get(export::export_skus))
         .route("/export/reels", get(export::export_reels))
         .route("/export/finance", get(export::export_finance))
+        .route("/export/jobs", post(export::create_job))
         .route("/print/jobs", get(printing::list).post(printing::prepare))
         .route("/print/jobs/{id}", get(printing::get))
         .route("/print/jobs/{id}/begin", post(printing::begin))
@@ -683,8 +725,21 @@ fn build_router(state: AppState, database: Option<Arc<dyn Database>>) -> Router 
     let protected = if let Some(database) = database {
         // StockPlanningService 与仓储同源注入，避免为兼容既有 AppState 字面量而复制数据库连接。
         let stock_planning = StockPlanningService::new(database.clone());
+        let imports = ImportService::new(database.clone());
+        let opening_stock = OpeningStockService::new(database.clone());
+        let background = BackgroundService::new(database.clone());
+        let outbox = OutboxWorker::new(database.clone(), 30, 50);
+        let ai_runtime = crate::ai_runtime::AiRuntime::from_environment(
+            database.clone(),
+            state.attachments.clone(),
+        )?;
         protected
+            .layer(Extension(ai_runtime))
             .layer(Extension(stock_planning))
+            .layer(Extension(imports))
+            .layer(Extension(opening_stock))
+            .layer(Extension(background))
+            .layer(Extension(outbox))
             .layer(Extension(database))
     } else {
         protected
@@ -694,7 +749,7 @@ fn build_router(state: AppState, database: Option<Arc<dyn Database>>) -> Router 
         auth_middleware,
     ));
 
-    Router::new()
+    let router = Router::new()
         .route("/api/v1/health", get(health::health))
         .route("/api/v1/auth/login", post(identity::login))
         .route(
@@ -708,5 +763,6 @@ fn build_router(state: AppState, database: Option<Arc<dyn Database>>) -> Router 
         .route("/mobile/icon.svg", get(mobile::mobile_icon))
         .route("/mobile/{*path}", get(mobile::not_found))
         .nest("/api/v1", protected)
-        .with_state(state)
+        .with_state(state);
+    Ok(router)
 }

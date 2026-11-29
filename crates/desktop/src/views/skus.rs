@@ -273,7 +273,12 @@ pub fn render(
             .child("当前账号可以查看商品，但没有新增、编辑或启停权限。")
             .into_any_element()
     } else if let Some(sku) = selected {
-        let attachment_panel = attachments::render(wb, sku.id, cx);
+        let attachment_panel = attachments::render(
+            wb,
+            cablepilot_core::domain::attachment::AttachmentSourceType::ProductSku,
+            sku.id,
+            cx,
+        );
         render_edit_form(
             sku,
             edit_name,
@@ -403,6 +408,7 @@ pub fn render(
         div().into_any_element()
     };
 
+    let import_panel = crate::views::import::render(wb, window, cx);
     div()
         .w_full()
         .min_w_0()
@@ -413,6 +419,8 @@ pub fn render(
         .child(table)
         .child(edit_form)
         .child(create_form)
+        .child(import_panel)
+        .child(crate::views::opening_stock::render(wb, window, cx))
         .into_any_element()
 }
 
@@ -843,7 +851,7 @@ fn status_label(status: SkuStatus) -> &'static str {
     }
 }
 
-fn set_text(
+pub(crate) fn set_text(
     state: &Option<Entity<InputState>>,
     value: &str,
     window: &mut Window,

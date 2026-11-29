@@ -663,12 +663,14 @@ impl SqliteTransaction {
             return Err(AppError::Conflict("采购建议更新版本必须推进 1".into()));
         }
         let result = sqlx::query(
-            "UPDATE purchase_suggestions SET assessment_json = ?, inventory_snapshot_json = ?, \
-             status = ?, draft_id = ?, updated_at = ?, version = version + 1 \
+            "UPDATE purchase_suggestions SET assessment_json = ?, policy_version = ?, \
+             inventory_snapshot_json = ?, status = ?, draft_id = ?, updated_at = ?, \
+             version = version + 1 \
              WHERE tenant_id = ? AND organization_id = ? AND warehouse_id = ? AND sku_id = ? \
              AND id = ? AND version = ?",
         )
         .bind(encode_assessment(&suggestion.assessment)?)
+        .bind(suggestion.assessment.policy_version)
         .bind(encode_snapshot(&suggestion.inventory_snapshot)?)
         .bind(suggestion.status.as_code())
         .bind(suggestion.draft_id)

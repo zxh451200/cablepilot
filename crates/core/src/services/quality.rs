@@ -412,6 +412,16 @@ impl QualityService {
             .ok_or_else(|| AppError::NotFound(format!("质量检查 {inspection_id}")))
     }
 
+    pub async fn list_inspections_for_organization(
+        &self,
+        tenant_id: TenantId,
+        organization_id: OrganizationId,
+    ) -> Result<Vec<QualityInspection>, AppError> {
+        self.db
+            .list_quality_inspections_for_organization(tenant_id, organization_id)
+            .await
+    }
+
     pub async fn list_inspections(
         &self,
         tenant_id: TenantId,

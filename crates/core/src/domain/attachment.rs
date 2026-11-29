@@ -22,6 +22,7 @@ pub enum AttachmentSourceType {
     BusinessPartner,
     SalesQuote,
     SalesOrder,
+    PurchaseOrder,
     GoodsReceipt,
     SalesDelivery,
     QualityInspection,
@@ -34,6 +35,7 @@ impl AttachmentSourceType {
             Self::BusinessPartner => "business_partner",
             Self::SalesQuote => "sales_quote",
             Self::SalesOrder => "sales_order",
+            Self::PurchaseOrder => "purchase_order",
             Self::GoodsReceipt => "goods_receipt",
             Self::SalesDelivery => "sales_delivery",
             Self::QualityInspection => "quality_inspection",
@@ -46,6 +48,7 @@ impl AttachmentSourceType {
             "business_partner" => Some(Self::BusinessPartner),
             "sales_quote" => Some(Self::SalesQuote),
             "sales_order" => Some(Self::SalesOrder),
+            "purchase_order" => Some(Self::PurchaseOrder),
             "goods_receipt" => Some(Self::GoodsReceipt),
             "sales_delivery" => Some(Self::SalesDelivery),
             "quality_inspection" => Some(Self::QualityInspection),
@@ -59,6 +62,7 @@ impl AttachmentSourceType {
             Self::ProductSku => permission::SKU_MANAGE,
             Self::BusinessPartner => permission::PARTNER_MANAGE,
             Self::SalesQuote | Self::SalesOrder => permission::SALES_MANAGE,
+            Self::PurchaseOrder => permission::PURCHASE_MANAGE,
             Self::GoodsReceipt => permission::INVENTORY_RECEIVE,
             Self::SalesDelivery => permission::INVENTORY_ISSUE,
             Self::QualityInspection => permission::INVENTORY_VIEW,
@@ -70,6 +74,7 @@ impl AttachmentSourceType {
             Self::ProductSku => permission::SKU_MANAGE,
             Self::BusinessPartner => permission::PARTNER_MANAGE,
             Self::SalesQuote | Self::SalesOrder => permission::SALES_MANAGE,
+            Self::PurchaseOrder => permission::PURCHASE_MANAGE,
             Self::GoodsReceipt => permission::INVENTORY_RECEIVE,
             Self::SalesDelivery => permission::INVENTORY_ISSUE,
             Self::QualityInspection => permission::INVENTORY_ADJUST,
@@ -348,6 +353,19 @@ mod tests {
         assert!(validate_attachment_file("photo.exe", "image/png", png).is_err());
         let oversized = vec![b' '; (MAX_ATTACHMENT_BYTES + 1) as usize];
         assert!(validate_attachment_file("large.txt", "text/plain", &oversized).is_err());
+    }
+
+    #[test]
+    fn purchase_order_source_round_trips_with_purchase_permission() {
+        let source = AttachmentSourceType::from_code("purchase_order").unwrap();
+        assert_eq!(source, AttachmentSourceType::PurchaseOrder);
+        assert_eq!(source.as_code(), "purchase_order");
+        assert_eq!(source.read_permission(), permission::PURCHASE_MANAGE);
+        assert_eq!(source.write_permission(), permission::PURCHASE_MANAGE);
+        assert_eq!(
+            AttachmentAcl::for_source(source, AttachmentVisibility::Organization).read_permission,
+            permission::PURCHASE_MANAGE
+        );
     }
 
     #[test]

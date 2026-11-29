@@ -34,6 +34,9 @@ pub const STOCK_COUNT_TEMPLATE_ID: Uuid =
     Uuid::from_u128(0x2af8_b465_03c1_47de_a75d_81c2_c7bb_9105);
 pub const PARTNER_STATEMENT_TEMPLATE_ID: Uuid =
     Uuid::from_u128(0xe5a9134d_78d2_4c68_b6f0_12b8547ea906);
+pub const SALES_QUOTE_TEMPLATE_ID: Uuid = Uuid::from_u128(0x8ac4e62f_7b19_4d86_a30d_f64b39d7c521);
+pub const QUALITY_INSPECTION_TEMPLATE_ID: Uuid =
+    Uuid::from_u128(0xf27b8c15_90a6_4f2d_b1a7_5e42c3d986ab);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -112,6 +115,16 @@ impl PrintService {
             return Ok(job);
         }
         let (dto, template_id) = match request.source_type {
+            PrintSourceType::SalesQuote => (
+                self.sales_quote_dto(tenant_id, organization_id, actor, &request)
+                    .await?,
+                SALES_QUOTE_TEMPLATE_ID,
+            ),
+            PrintSourceType::QualityInspection => (
+                self.quality_inspection_dto(tenant_id, organization_id, actor, &request)
+                    .await?,
+                QUALITY_INSPECTION_TEMPLATE_ID,
+            ),
             PrintSourceType::SalesOrder => (
                 self.sales_order_dto(tenant_id, organization_id, actor, &request)
                     .await?,
@@ -152,12 +165,6 @@ impl PrintService {
                     .await?,
                 PARTNER_STATEMENT_TEMPLATE_ID,
             ),
-            source => {
-                return Err(AppError::Validation(format!(
-                    "当前版本暂不支持打印 {}",
-                    source.as_code()
-                )))
-            }
         };
         let job = prepare(
             PrintDocumentRef {
@@ -1286,6 +1293,196 @@ impl PrintService {
         Ok(dto)
     }
 
+    async fn sales_quote_dto(
+        &self,
+        tenant_id: TenantId,
+        organization_id: OrganizationId,
+        actor: &AuthContext,
+        request: &PreparePrintCommand,
+    ) -> Result<serde_json::Value, AppError> {
+        let (quote, lines) = self
+            .db
+            .list_sales_quotes(tenant_id)
+            .await?
+            .into_iter()
+            .find(|(quote, _)| quote.id == request.source_id)
+            .ok_or_else(|| AppError::NotFound(format!("销售报价 {}", request.source_id)))?;
+        if quote.organization_id != organization_id || quote.version != request.source_version {
+            return Err(AppError::Conflict(
+                "销售报价组织或版本已变化，请刷新后重试".into(),
+            ));
+        }
+        require_object(
+            actor,
+            "sales_quote",
+            organization_id,
+            Some(quote.warehouse_id),
+            quote.id,
+        )?;
+        if lines.is_empty() {
+            return Err(AppError::Validation("销售报价至少要有一行".into()));
+        }
+        if lines
+            .iter()
+            .any(|line| line.tenant_id != tenant_id || line.sales_quote_id != quote.id)
+        {
+            return Err(AppError::Validation("销售报价行归属无效".into()));
+        }
+        let company = self.company_for_print(tenant_id, organization_id).await?;
+        let customer = self
+            .partner_for_print(tenant_id, organization_id, actor, quote.customer_id)
+            .await?;
+        if !matches!(
+            customer.partner_type,
+            PartnerType::Customer | PartnerType::Both
+        ) {
+            return Err(AppError::NotFound(format!("客户 {}", quote.customer_id)));
+        }
+        let warehouse = self
+            .warehouse_for_print(tenant_id, organization_id, actor, quote.warehouse_id)
+            .await?;
+        let show_price = actor.allows_field("sales.unit_price");
+        let mut total = rust_decimal::Decimal::ZERO;
+        let mut printed_lines = Vec::with_capacity(lines.len());
+        for line in lines {
+            let amount = line.quoted_qty.value() * line.unit_price.value();
+            total += amount;
+            let mut value = serde_json::json!({
+                "line_no": line.line_no,
+                "sku_code": line.sku_code_snapshot,
+                "name": line.name_snapshot,
+                "unit": line.base_unit_code,
+                "quoted_qty": line.quoted_qty.value().to_string(),
+            });
+            if show_price {
+                value["unit_price"] = serde_json::json!(line.unit_price.value().to_string());
+                value["amount"] = serde_json::json!(amount.to_string());
+            }
+            printed_lines.push(value);
+        }
+        let mut dto = serde_json::json!({
+            "schema_version": 1,
+            "document_type": "sales_quote",
+            "company": { "name": company.name },
+            "document": {
+                "id": quote.id,
+                "document_no": quote.document_no,
+                "document_date": quote.document_date,
+                "valid_until": quote.valid_until,
+                "converted_order_id": quote.converted_order_id,
+                "status": quote.status.as_code(),
+                "version": quote.version,
+                "warehouse_id": quote.warehouse_id,
+                "note": quote.note,
+            },
+            "customer": partner_json(&customer, actor),
+            "warehouse": { "code": warehouse.code, "name": warehouse.name },
+            "lines": printed_lines,
+        });
+        if show_price {
+            dto["total_amount"] = serde_json::json!(total.to_string());
+        }
+        Ok(dto)
+    }
+
+    async fn quality_inspection_dto(
+        &self,
+        tenant_id: TenantId,
+        organization_id: OrganizationId,
+        actor: &AuthContext,
+        request: &PreparePrintCommand,
+    ) -> Result<serde_json::Value, AppError> {
+        let inspection = self
+            .db
+            .get_quality_inspection(tenant_id, organization_id, request.source_id)
+            .await?
+            .ok_or_else(|| AppError::NotFound(format!("质量检验单 {}", request.source_id)))?;
+        if inspection.version != request.source_version {
+            return Err(AppError::Conflict(
+                "质量检验单版本已变化，请刷新后重试".into(),
+            ));
+        }
+        let reel = self
+            .db
+            .get_reel(tenant_id, inspection.reel_id)
+            .await?
+            .ok_or_else(|| AppError::NotFound(format!("盘号 {}", inspection.reel_id)))?;
+        require_object(
+            actor,
+            "quality_inspection",
+            organization_id,
+            Some(reel.warehouse_id),
+            inspection.id,
+        )?;
+        require_object(
+            actor,
+            "reel",
+            organization_id,
+            Some(reel.warehouse_id),
+            reel.id,
+        )?;
+        let company = self.company_for_print(tenant_id, organization_id).await?;
+        let warehouse = self
+            .warehouse_for_print(tenant_id, organization_id, actor, reel.warehouse_id)
+            .await?;
+        let sku = self
+            .sku_for_print(tenant_id, organization_id, actor, reel.sku_id, warehouse.id)
+            .await?;
+        Ok(serde_json::json!({
+            "schema_version": 1,
+            "document_type": "quality_inspection",
+            "company": { "name": company.name },
+            "document": {
+                "id": inspection.id,
+                "document_no": format!("QI-{}", inspection.id),
+                "document_date": inspection.submitted_at.date().to_string(),
+                "status": inspection.status.as_code(),
+                "version": inspection.version,
+                "warehouse_id": reel.warehouse_id,
+                "note": inspection.reason,
+            },
+            "inspection": {
+                "reason": inspection.reason,
+                "submitted_by": inspection.submitted_by,
+                "submitted_at": inspection.submitted_at,
+                "decision_reason": inspection.decision_reason,
+                "scrap_disposition": inspection.scrap_disposition.map(|value| value.as_code()),
+                "approved_by": inspection.approved_by,
+                "decided_at": inspection.decided_at,
+            },
+            "reel": {
+                "id": reel.id,
+                "reel_code": reel.reel_code,
+                "lot_code": reel.lot_code,
+                "original_length": reel.original_length.value().to_string(),
+                "remaining_length": reel.remaining_length.value().to_string(),
+                "reserved_length": reel.reserved_length.value().to_string(),
+                "quality_status": reel.quality_status.as_code(),
+                "status": reel.status.as_code(),
+            },
+            "sku": {
+                "code": sku.code,
+                "name": sku.name,
+                "unit": sku.base_unit_code,
+                "specification": sku.specification,
+            },
+            "warehouse": { "code": warehouse.code, "name": warehouse.name },
+            "lines": [{
+                "line_no": 1,
+                "sku_code": sku.code,
+                "name": sku.name,
+                "unit": sku.base_unit_code,
+                "reel_code": reel.reel_code,
+                "lot_code": reel.lot_code,
+                "original_length": reel.original_length.value().to_string(),
+                "remaining_length": reel.remaining_length.value().to_string(),
+                "reserved_length": reel.reserved_length.value().to_string(),
+                "quality_status": reel.quality_status.as_code(),
+                "status": reel.status.as_code(),
+            }],
+        }))
+    }
+
     async fn sales_order_dto(
         &self,
         tenant_id: TenantId,
@@ -1427,6 +1624,21 @@ impl PrintService {
         ) {
             return Err(AppError::Forbidden("当前授权范围不含打印任务来源".into()));
         }
+        if matches!(
+            job.snapshot().document.source_type,
+            PrintSourceType::Reel | PrintSourceType::QualityInspection
+        ) {
+            let reel_id = job
+                .snapshot()
+                .redacted_dto
+                .pointer("/reel/id")
+                .and_then(serde_json::Value::as_str)
+                .and_then(|value| value.parse().ok())
+                .ok_or_else(|| AppError::Storage("打印快照缺少盘号边界".into()))?;
+            if !actor.allows_object("reel", organization_id, warehouse_id, None, &[], reel_id) {
+                return Err(AppError::Forbidden("当前授权范围不含打印盘号".into()));
+            }
+        }
         if job.snapshot().document.source_type == PrintSourceType::TransferOrder {
             let to_warehouse_id = job
                 .snapshot()
@@ -1440,7 +1652,9 @@ impl PrintService {
             }
         }
         let partner_pointer = match job.snapshot().document.source_type {
-            PrintSourceType::SalesOrder | PrintSourceType::SalesDelivery => "/customer/id",
+            PrintSourceType::SalesOrder
+            | PrintSourceType::SalesQuote
+            | PrintSourceType::SalesDelivery => "/customer/id",
             PrintSourceType::PurchaseOrder => "/supplier/id",
             PrintSourceType::GoodsReceipt => "/supplier/id",
             PrintSourceType::PartnerStatement => "/partner/id",
@@ -1458,6 +1672,7 @@ impl PrintService {
         if matches!(
             job.snapshot().document.source_type,
             PrintSourceType::SalesOrder
+                | PrintSourceType::SalesQuote
                 | PrintSourceType::PurchaseOrder
                 | PrintSourceType::SalesDelivery
                 | PrintSourceType::PartnerStatement
@@ -1511,7 +1726,9 @@ fn require_source_permission(
     actor: &AuthContext,
 ) -> Result<(), AppError> {
     match source_type {
-        PrintSourceType::SalesOrder => actor.require(permission::SALES_MANAGE),
+        PrintSourceType::SalesOrder | PrintSourceType::SalesQuote => {
+            actor.require(permission::SALES_MANAGE)
+        }
         PrintSourceType::PurchaseOrder => actor.require(permission::PURCHASE_MANAGE),
         PrintSourceType::GoodsReceipt => actor.require(permission::INVENTORY_RECEIVE),
         PrintSourceType::SalesDelivery => actor.require(permission::SALES_MANAGE),
@@ -1519,13 +1736,14 @@ fn require_source_permission(
             actor.require(permission::INVENTORY_ADJUST)?;
             actor.require(permission::INVENTORY_VIEW)
         }
-        PrintSourceType::Reel => actor.require(permission::INVENTORY_VIEW),
+        PrintSourceType::Reel | PrintSourceType::QualityInspection => {
+            actor.require(permission::INVENTORY_VIEW)
+        }
         PrintSourceType::StockCount => {
             actor.require(permission::INVENTORY_ADJUST)?;
             actor.require(permission::INVENTORY_VIEW)
         }
         PrintSourceType::PartnerStatement => actor.require(permission::FINANCE_VIEW),
-        PrintSourceType::SalesQuote | PrintSourceType::QualityInspection => Ok(()),
     }
 }
 

@@ -1789,3 +1789,168 @@ async fn reel_write_responses_redact_inventory_cost_recursively() {
         .unwrap();
     assert!(stored.get("remaining_cost_value").is_some());
 }
+
+async fn insert_http_receivable(
+    server: &TestServer,
+    document_no: &str,
+    amount_e6: i64,
+    due_date: &str,
+) -> Uuid {
+    let id = new_id();
+    sqlx::query(
+        "INSERT INTO finance_documents \
+         (id, tenant_id, organization_id, document_no, direction, partner_id, \
+          source_document_type, source_document_id, amount_e6, settled_amount_e6, \
+          status, due_date, version, created_at) \
+         VALUES (?, ?, ?, ?, 'receivable', ?, 'sales_delivery', ?, ?, 0, 'open', ?, 1, ?)",
+    )
+    .bind(id)
+    .bind(server.tenant_id)
+    .bind(server.organization_id)
+    .bind(document_no)
+    .bind(server.partner_id)
+    .bind(new_id())
+    .bind(amount_e6)
+    .bind(due_date)
+    .bind(time::OffsetDateTime::now_utc())
+    .execute(&server.pool)
+    .await
+    .unwrap();
+    id
+}
+
+#[tokio::test]
+async fn finance_http_allocates_across_documents_replays_and_reports_historical_aging() {
+    let server = spawn_server().await;
+    let first = insert_http_receivable(&server, "AR-HTTP-001", 100_000_000, "2025-01-01").await;
+    let second = insert_http_receivable(&server, "AR-HTTP-002", 200_000_000, "2025-02-01").await;
+    let body = json!({
+        "allocations": [
+            { "finance_document_id": first, "amount": "30" },
+            { "finance_document_id": second, "amount": "70" }
+        ],
+        "method": "bank",
+        "note": "跨单 HTTP 收款"
+    });
+
+    let missing_key = server
+        .request(
+            "POST",
+            "/api/v1/finance/payments",
+            Some(&server.manager_token),
+            body.clone(),
+        )
+        .await;
+    assert_eq!(missing_key.status, 400, "{missing_key:?}");
+
+    let posted = request_with_idempotency(
+        &server,
+        "POST",
+        "/api/v1/finance/payments",
+        Some(&server.manager_token),
+        body.clone(),
+        "finance-http-cross-document",
+    )
+    .await;
+    assert_eq!(posted.status, 200, "{posted:?}");
+    assert_eq!(posted.body["payment"]["amount"], "100");
+    assert!(posted.body["payment"]["finance_document_id"].is_null());
+    for (id, settled) in [(first, "30"), (second, "70")] {
+        let document = posted.body["documents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|document| document["id"] == id.to_string())
+            .unwrap();
+        assert_eq!(document["settled_amount"], settled);
+    }
+
+    let replay = request_with_idempotency(
+        &server,
+        "POST",
+        "/api/v1/finance/payments",
+        Some(&server.manager_token),
+        body,
+        "finance-http-cross-document",
+    )
+    .await;
+    assert_eq!(replay.status, 200, "{replay:?}");
+    assert_eq!(replay.body, posted.body);
+
+    let mismatch = request_with_idempotency(
+        &server,
+        "POST",
+        "/api/v1/finance/payments",
+        Some(&server.manager_token),
+        json!({
+            "allocations": [{ "finance_document_id": first, "amount": "31" }],
+            "method": "bank"
+        }),
+        "finance-http-cross-document",
+    )
+    .await;
+    assert_eq!(mismatch.status, 409, "{mismatch:?}");
+
+    let aging = request(
+        &server,
+        "GET",
+        "/api/v1/finance/aging?as_of=2025-03-03&direction=receivable",
+        Some(&server.manager_token),
+        None,
+    )
+    .await;
+    assert_eq!(aging.status, 200, "{aging:?}");
+    assert_eq!(aging.body["as_of"], "2025-03-03");
+    for (id, outstanding, bucket, days) in [(first, "70", "61_90", 61), (second, "130", "1_30", 30)]
+    {
+        let item = aging.body["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["document"]["id"] == id.to_string())
+            .unwrap();
+        assert_eq!(item["outstanding"], outstanding);
+        assert_eq!(item["bucket"], bucket);
+        assert_eq!(item["days_overdue"], days);
+    }
+    assert_eq!(aging.body["receivable_total"], "200");
+    assert_eq!(aging.body["overdue_total"], "200");
+
+    let payment_id = json_id(&posted.body["payment"]);
+    let reversed = request_with_idempotency(
+        &server,
+        "POST",
+        &format!("/api/v1/finance/payments/{payment_id}/reverse"),
+        Some(&server.manager_token),
+        json!({ "reason": "整笔退款回归" }),
+        "finance-http-cross-document-reverse",
+    )
+    .await;
+    assert_eq!(reversed.status, 200, "{reversed:?}");
+    assert_eq!(reversed.body["payment"]["method"], "reversal");
+    assert_eq!(
+        reversed.body["payment"]["reversal_of_id"],
+        payment_id.to_string()
+    );
+    assert!(reversed.body["allocations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|allocation| allocation["amount"].as_str().unwrap().starts_with('-')));
+    assert!(reversed.body["documents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|document| document["settled_amount"] == "0" && document["status"] == "open"));
+
+    let restored_aging = request(
+        &server,
+        "GET",
+        "/api/v1/finance/aging?as_of=2025-03-03&direction=receivable",
+        Some(&server.manager_token),
+        None,
+    )
+    .await;
+    assert_eq!(restored_aging.status, 200, "{restored_aging:?}");
+    assert_eq!(restored_aging.body["receivable_total"], "300");
+}

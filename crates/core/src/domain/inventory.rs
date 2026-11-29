@@ -28,6 +28,8 @@ pub enum SourceDocumentType {
     ReelLocationMove,
     /// 盘号冻结 / 解冻等状态操作。
     ReelStatusChange,
+    /// 经审批的受控期初库存建账。
+    OpeningBalance,
 }
 
 impl SourceDocumentType {
@@ -42,6 +44,7 @@ impl SourceDocumentType {
             SourceDocumentType::TransferOrder => "transfer_order",
             SourceDocumentType::ReelLocationMove => "reel_location_move",
             SourceDocumentType::ReelStatusChange => "reel_status_change",
+            SourceDocumentType::OpeningBalance => "opening_balance",
         }
     }
 
@@ -56,6 +59,7 @@ impl SourceDocumentType {
             "transfer_order" => Some(SourceDocumentType::TransferOrder),
             "reel_location_move" => Some(SourceDocumentType::ReelLocationMove),
             "reel_status_change" => Some(SourceDocumentType::ReelStatusChange),
+            "opening_balance" => Some(SourceDocumentType::OpeningBalance),
             _ => None,
         }
     }
@@ -89,6 +93,8 @@ pub enum MovementKind {
     StockUnfreeze,
     /// 调拨差异关闭：从未收在途桶冲销报损。
     TransferLoss,
+    /// 受控期初库存建账。
+    OpeningBalance,
 }
 
 impl MovementKind {
@@ -106,6 +112,7 @@ impl MovementKind {
             MovementKind::StockFreeze => "stock_freeze",
             MovementKind::StockUnfreeze => "stock_unfreeze",
             MovementKind::TransferLoss => "transfer_loss",
+            MovementKind::OpeningBalance => "opening_balance",
         }
     }
 
@@ -123,6 +130,7 @@ impl MovementKind {
             "stock_freeze" => Some(MovementKind::StockFreeze),
             "stock_unfreeze" => Some(MovementKind::StockUnfreeze),
             "transfer_loss" => Some(MovementKind::TransferLoss),
+            "opening_balance" => Some(MovementKind::OpeningBalance),
             _ => None,
         }
     }

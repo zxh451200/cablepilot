@@ -112,18 +112,18 @@ PostgreSQL 说明：当前未配置 `CABLEPILOT_TEST_DATABASE_URL`，PostgreSQL 
 | 物流 HTTP 契约 | 通过 | 修正交付二元组、聚合对象与 ID 的响应路径及业务校验 422 契约；签收数量不守恒在服务边界转为业务校验，不再误报 500；HTTP 与 Core 物流生命周期回归通过 |
 | 库位 HTTP 与幂等 | 通过 | 修正盘号管理 SKU、库位/盘号聚合 ID 路径；移库冻结桶零值统一序列化为 `0`，消除首次响应 `-0` 与幂等重放 `0` 的不一致；Core 负零回归与库位 HTTP 2 项通过 |
 | 库存规划 HTTP 契约 | 通过 | 刷新、告警确认和采购建议转换时间字段统一使用 RFC 3339；快照、告警、建议与草稿响应时间不再序列化为元组；库存策略 3 项与调拨 2 项 HTTP 回归通过 |
-| 最终全工作区测试 | 通过 | `cargo test --workspace --all-targets -j 1`：42 个测试套件，470 项通过、0 失败、1 项 Windows 后台打印测试按设计忽略 |
-| 最新桌面构建与单测 | 通过 | `CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 cargo build -p cablepilot-desktop -j 1` 构建成功；Desktop Business 集成测试 16/16 通过 |
+| 历史全工作区测试（本轮新增功能前） | 通过 | 该检查点 `cargo test --workspace --all-targets -j 1`：42 个测试套件，470 项通过、0 失败、1 项 Windows 后台打印测试按设计忽略；不代表本轮新增功能后的最终结果 |
+| 历史桌面构建与单测（本轮新增功能前） | 通过 | `CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 cargo build -p cablepilot-desktop -j 1` 构建成功；Desktop Business 集成测试 16/16 通过 |
 | 库存规划时间格式兼容 | 通过 | 新数据统一序列化为 RFC 3339；旧内测九元素时间数组仍可读取，`timestamps_serialize_as_rfc3339_and_read_legacy_tuples` 回归通过 |
-| 最终严格 Clippy | 通过 | `cargo clippy --workspace --all-targets -j 1 -- -D warnings`，Core、Storage、Server、Desktop 全部通过 |
+| 历史严格 Clippy（本轮新增功能前） | 通过 | `cargo clippy --workspace --all-targets -j 1 -- -D warnings`，Core、Storage、Server、Desktop 全部通过 |
 
 ## 规格完成度（2026-11-29）
 
 当前版本仍为可内测的 2.4.0，不能按完整产品或正式商用交付结项。已核对的主要未完成项：
 
-- Excel/CSV 导入任务；借还/押金；LLM Provider/RAG/评测；任务中心与 Outbox 恢复 Worker；PITR/恢复演练。
-- 签名安装包与自动升级；PostgreSQL 真实运行时契约。
-- 报价单与质检单打印来源仍为占位，未开放完整打印流程。
+- 借还/押金；签名安装包与自动升级；WAL/PITR 配置和真实恢复演练。
+- PostgreSQL 真实运行时契约与备份/恢复演练。
+- 报价单与质检单打印已实现完整来源链路；尚缺桌面打印中心实机预览与系统后台打印回归，不列为规格缺口。
 
 上述缺口与“未验证项”不同：未验证项可能已有实现但缺少目标环境证据，规格缺口则表示能力尚未完整实现。
 
@@ -131,6 +131,7 @@ PostgreSQL 说明：当前未配置 `CABLEPILOT_TEST_DATABASE_URL`，PostgreSQL 
 
 - PostgreSQL 真实运行时契约与 Business 客户端连接真实 PostgreSQL 服务器的 GUI 回归
 - 中文输入法（IME）在 GPUI 输入框中的组合输入
+- 销售报价单与质量检验单在桌面打印中心的实机预览、PDF 导出和 Windows 后台打印回归
 - 剪贴板复制粘贴、全局快捷键
 - 高 DPI 缩放、多显示器、窗口最小化/最大化后的布局；本轮已核对当前缩放屏幕上的宽窄布局，150%/200% 与多显示器仍待专项测试
 - USB HID 扫码枪的连续扫码、GS1 规则配置与实体扫码设备验证

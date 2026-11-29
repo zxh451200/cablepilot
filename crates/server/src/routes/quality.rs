@@ -16,6 +16,7 @@ use cablepilot_core::services::quality::{
     ApproveQualityInspectionCommand, SubmitQualityInspectionCommand,
 };
 use serde::Deserialize;
+use std::collections::HashSet;
 use uuid::Uuid;
 
 async fn require_inspection_scope(
@@ -44,7 +45,7 @@ async fn require_inspection_scope(
 
 #[derive(Deserialize)]
 pub struct ListInspectionsQuery {
-    pub reel_id: Uuid,
+    pub reel_id: Option<Uuid>,
 }
 
 pub async fn list(
@@ -53,15 +54,36 @@ pub async fn list(
     Query(query): Query<ListInspectionsQuery>,
 ) -> Result<Json<Vec<QualityInspection>>, ApiError> {
     auth.require(permission::INVENTORY_VIEW)?;
-    require_reel_scope(&s, &auth.0, query.reel_id).await?;
-    let mut inspections = s
-        .quality
-        .list_inspections(
-            s.company.tenant_id,
-            s.company.organization_id,
-            query.reel_id,
-        )
-        .await?;
+    let mut inspections = if let Some(reel_id) = query.reel_id {
+        require_reel_scope(&s, &auth.0, reel_id).await?;
+        s.quality
+            .list_inspections(s.company.tenant_id, s.company.organization_id, reel_id)
+            .await?
+    } else {
+        let visible_reels: HashSet<_> = s
+            .inventory
+            .list_reels(s.company.tenant_id)
+            .await?
+            .into_iter()
+            .filter(|reel| {
+                auth.0.allows_object(
+                    "reel",
+                    s.company.organization_id,
+                    Some(reel.warehouse_id),
+                    None,
+                    &[],
+                    reel.id,
+                )
+            })
+            .map(|reel| reel.id)
+            .collect();
+        let mut all = s
+            .quality
+            .list_inspections_for_organization(s.company.tenant_id, s.company.organization_id)
+            .await?;
+        all.retain(|inspection| visible_reels.contains(&inspection.reel_id));
+        all
+    };
     inspections.retain(|inspection| {
         auth.0.allows_object(
             "quality_inspection",

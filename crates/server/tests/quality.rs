@@ -419,6 +419,18 @@ async fn assert_history_and_detail(server: &TestServer, reel_id: Uuid, inspectio
     assert_eq!(history.status, 200, "{history:?}");
     assert_eq!(history.body, json!([inspection]));
 
+    let organization_history = request(
+        server,
+        "GET",
+        "/api/v1/quality/inspections",
+        Some(&server.reader_token),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(organization_history.status, 200, "{organization_history:?}");
+    assert_eq!(organization_history.body, json!([inspection]));
+
     let detail = request(
         server,
         "GET",

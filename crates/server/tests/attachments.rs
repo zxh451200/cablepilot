@@ -34,6 +34,8 @@ struct TestServer {
     foreign_tenant_addr: SocketAddr,
     tenant_id: Uuid,
     sku_id: Uuid,
+    sales_order_id: Uuid,
+    purchase_order_id: Uuid,
     admin_token: String,
     manager_id: Uuid,
     manager_token: String,
@@ -136,6 +138,57 @@ async fn spawn_server() -> TestServer {
         .seed_default_roles(company.tenant_id)
         .await
         .unwrap();
+    let warehouse = SetupService::new(db.clone())
+        .warehouses(company.tenant_id)
+        .await
+        .unwrap()
+        .remove(0);
+    let partner = PartnerService::new(db.clone())
+        .create_partner(
+            company.tenant_id,
+            "ATTACHMENT-HTTP-PARTNER",
+            cablepilot_core::domain::partner::PartnerType::Both,
+            "附件订单伙伴",
+            "附件订单伙伴",
+            None,
+            None,
+            None,
+            30,
+            rust_decimal::Decimal::ZERO,
+        )
+        .await
+        .unwrap();
+    let (sales_order, _) = SalesService::new(db.clone(), InventoryService::new(db.clone()))
+        .create_order(
+            company.tenant_id,
+            company.organization_id,
+            partner.id,
+            warehouse.id,
+            vec![cablepilot_core::domain::sales::NewSalesOrderLine {
+                sku_id: sku.id,
+                ordered_qty: rust_decimal::Decimal::ONE,
+                unit_price: rust_decimal::Decimal::ONE,
+            }],
+            None,
+        )
+        .await
+        .unwrap();
+    let (purchase_order, _) = PurchaseService::new(db.clone(), InventoryService::new(db.clone()))
+        .create_order(
+            company.tenant_id,
+            company.organization_id,
+            partner.id,
+            warehouse.id,
+            vec![cablepilot_core::domain::purchase::NewPurchaseOrderLine {
+                sku_id: sku.id,
+                reel_count: 1,
+                expected_length: rust_decimal::Decimal::ONE,
+                unit_cost: rust_decimal::Decimal::ONE,
+            }],
+            None,
+        )
+        .await
+        .unwrap();
 
     let mut tokens = Vec::new();
     let mut admin_id = Uuid::nil();
@@ -196,6 +249,8 @@ async fn spawn_server() -> TestServer {
         tenant_id: company.tenant_id,
         router: app_router,
         sku_id: sku.id,
+        sales_order_id: sales_order.id,
+        purchase_order_id: purchase_order.id,
         admin_token: tokens[0].clone(),
         manager_id,
         manager_token: tokens[1].clone(),
@@ -300,7 +355,8 @@ fn base64_encode(content: &[u8]) -> String {
     output
 }
 
-fn upload_body(
+fn upload_body_for(
+    source_type: &str,
     source_id: Uuid,
     visibility: &str,
     filename: &str,
@@ -308,7 +364,7 @@ fn upload_body(
     content: &[u8],
 ) -> Vec<u8> {
     serde_json::to_vec(&json!({
-        "source_type": "product_sku",
+        "source_type": source_type,
         "source_id": source_id,
         "original_name": filename,
         "declared_mime": mime,
@@ -318,11 +374,29 @@ fn upload_body(
     .unwrap()
 }
 
+fn upload_body(
+    source_id: Uuid,
+    visibility: &str,
+    filename: &str,
+    mime: &str,
+    content: &[u8],
+) -> Vec<u8> {
+    upload_body_for(
+        "product_sku",
+        source_id,
+        visibility,
+        filename,
+        mime,
+        content,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
-async fn upload_to(
+async fn upload_to_for(
     addr: SocketAddr,
     token: &str,
     key: Option<&str>,
+    source_type: &str,
     source_id: Uuid,
     visibility: &str,
     filename: &str,
@@ -340,7 +414,32 @@ async fn upload_to(
         Some(token),
         &headers,
         Some("application/json"),
-        upload_body(source_id, visibility, filename, mime, content),
+        upload_body_for(source_type, source_id, visibility, filename, mime, content),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn upload_to(
+    addr: SocketAddr,
+    token: &str,
+    key: Option<&str>,
+    source_id: Uuid,
+    visibility: &str,
+    filename: &str,
+    mime: &str,
+    content: &[u8],
+) -> Response {
+    upload_to_for(
+        addr,
+        token,
+        key,
+        "product_sku",
+        source_id,
+        visibility,
+        filename,
+        mime,
+        content,
     )
     .await
 }
@@ -370,6 +469,170 @@ async fn upload(
 
 fn attachment_id(response: &Response) -> Uuid {
     response.json()["id"].as_str().unwrap().parse().unwrap()
+}
+
+#[tokio::test]
+async fn order_attachment_sources_enforce_permissions_and_isolate_lists() {
+    let server = spawn_server().await;
+    let sales_upload = upload_to_for(
+        server.addr,
+        &server.sales_token,
+        Some("sales-order-attachment"),
+        "sales_order",
+        server.sales_order_id,
+        "organization",
+        "sales.txt",
+        "text/plain",
+        b"sales-order-attachment",
+    )
+    .await;
+    assert_eq!(sales_upload.status, 200, "{sales_upload:?}");
+    assert_eq!(sales_upload.json()["source_type"], "sales_order");
+    assert_eq!(
+        sales_upload.json()["source_id"],
+        server.sales_order_id.to_string()
+    );
+
+    let sales_replay = upload_to_for(
+        server.addr,
+        &server.sales_token,
+        Some("sales-order-attachment"),
+        "sales_order",
+        server.sales_order_id,
+        "organization",
+        "sales.txt",
+        "text/plain",
+        b"sales-order-attachment",
+    )
+    .await;
+    assert_eq!(sales_replay.status, 200, "{sales_replay:?}");
+    assert_eq!(attachment_id(&sales_replay), attachment_id(&sales_upload));
+
+    let purchase_denied = upload_to_for(
+        server.addr,
+        &server.sales_token,
+        Some("sales-cannot-upload-purchase-order"),
+        "purchase_order",
+        server.purchase_order_id,
+        "organization",
+        "purchase.txt",
+        "text/plain",
+        b"purchase-order-attachment",
+    )
+    .await;
+    assert_eq!(purchase_denied.status, 403, "{purchase_denied:?}");
+
+    let purchase_upload = upload_to_for(
+        server.addr,
+        &server.admin_token,
+        Some("purchase-order-attachment"),
+        "purchase_order",
+        server.purchase_order_id,
+        "organization",
+        "purchase.txt",
+        "text/plain",
+        b"purchase-order-attachment",
+    )
+    .await;
+    assert_eq!(purchase_upload.status, 200, "{purchase_upload:?}");
+    assert_eq!(purchase_upload.json()["source_type"], "purchase_order");
+    assert_eq!(
+        purchase_upload.json()["source_id"],
+        server.purchase_order_id.to_string()
+    );
+    let sales_id = attachment_id(&sales_upload);
+    let purchase_id = attachment_id(&purchase_upload);
+
+    for (source_type, source_id, expected_id, expected_body) in [
+        (
+            "sales_order",
+            server.sales_order_id,
+            sales_id,
+            b"sales-order-attachment".as_slice(),
+        ),
+        (
+            "purchase_order",
+            server.purchase_order_id,
+            purchase_id,
+            b"purchase-order-attachment".as_slice(),
+        ),
+    ] {
+        let list = request(
+            &server,
+            "GET",
+            &format!("/api/v1/attachments?source_type={source_type}&source_id={source_id}"),
+            Some(&server.admin_token),
+        )
+        .await;
+        assert_eq!(list.status, 200, "{list:?}");
+        let entries = list.json().as_array().unwrap().clone();
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert_eq!(entries[0]["id"], expected_id.to_string());
+
+        let download = request(
+            &server,
+            "GET",
+            &format!("/api/v1/attachments/{expected_id}/download"),
+            Some(&server.admin_token),
+        )
+        .await;
+        assert_eq!(download.status, 200, "{download:?}");
+        assert_eq!(download.body, expected_body);
+    }
+
+    let sku_list = request(
+        &server,
+        "GET",
+        &format!(
+            "/api/v1/attachments?source_type=product_sku&source_id={}",
+            server.sku_id
+        ),
+        Some(&server.admin_token),
+    )
+    .await;
+    assert_eq!(sku_list.status, 200);
+    assert!(sku_list.json().as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn order_attachment_missing_and_foreign_tenant_sources_are_not_found() {
+    let server = spawn_server().await;
+    for (key, source_type) in [
+        ("missing-sales-order", "sales_order"),
+        ("missing-purchase-order", "purchase_order"),
+    ] {
+        let missing = upload_to_for(
+            server.addr,
+            &server.admin_token,
+            Some(key),
+            source_type,
+            new_id(),
+            "organization",
+            "missing.txt",
+            "text/plain",
+            b"missing",
+        )
+        .await;
+        assert_eq!(missing.status, 404, "{missing:?}");
+
+        let foreign = upload_to_for(
+            server.foreign_tenant_addr,
+            BOOTSTRAP_TOKEN,
+            Some(key),
+            source_type,
+            if source_type == "sales_order" {
+                server.sales_order_id
+            } else {
+                server.purchase_order_id
+            },
+            "organization",
+            "missing.txt",
+            "text/plain",
+            b"missing",
+        )
+        .await;
+        assert_eq!(foreign.status, 404, "{foreign:?}");
+    }
 }
 
 #[tokio::test]

@@ -34,6 +34,12 @@ async fn location_storage_and_relocation_rollback_on_disk() {
 }
 
 #[tokio::test]
+async fn reel_event_location_scope_allows_valid_null_sides_on_disk() {
+    let db = SqliteDatabase::open_in_memory().await.unwrap();
+    common::reel_event_location_scope_contract(Arc::new(db)).await;
+}
+
+#[tokio::test]
 async fn attachment_lifecycle_in_memory() {
     let db = SqliteDatabase::open_in_memory().await.unwrap();
     common::attachment_lifecycle_contract(Arc::new(db)).await;
@@ -108,6 +114,12 @@ async fn restore_rejects_invalid_snapshot_without_creating_target() {
 async fn inventory_adjustment_lifecycle_in_memory() {
     let db = SqliteDatabase::open_in_memory().await.unwrap();
     common::inventory_adjustment_lifecycle(Arc::new(db)).await;
+}
+
+#[tokio::test]
+async fn import_lifecycle_in_memory() {
+    let db = SqliteDatabase::open_in_memory().await.unwrap();
+    common::import_lifecycle_contract(Arc::new(db)).await;
 }
 
 #[tokio::test]
@@ -2633,6 +2645,147 @@ async fn attachment_metadata_is_retained_and_cannot_be_physically_deleted() {
         Some(uploaded)
     );
     raw.close().await;
+}
+
+#[tokio::test]
+async fn purchase_order_attachment_migration_preserves_metadata_and_immutability() {
+    use uuid::Uuid;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("attachment-source-migration.db");
+    let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", path.display()))
+        .await
+        .unwrap();
+    sqlx::raw_sql(
+        "CREATE TABLE tenants (id BLOB PRIMARY KEY);
+         CREATE TABLE organizations (
+             id BLOB PRIMARY KEY,
+             tenant_id BLOB NOT NULL UNIQUE,
+             UNIQUE (tenant_id, id),
+             FOREIGN KEY (tenant_id) REFERENCES tenants(id)
+         );
+         CREATE TABLE attachments (
+             id BLOB PRIMARY KEY,
+             tenant_id BLOB NOT NULL REFERENCES tenants(id),
+             organization_id BLOB NOT NULL,
+             source_type TEXT NOT NULL CHECK (source_type IN (
+                 'product_sku','business_partner','sales_quote','sales_order',
+                 'goods_receipt','sales_delivery','quality_inspection'
+             )),
+             source_id BLOB NOT NULL,
+             original_name TEXT NOT NULL,
+             object_key TEXT NOT NULL UNIQUE,
+             sha256 TEXT NOT NULL,
+             size_bytes INTEGER NOT NULL,
+             mime_type TEXT NOT NULL,
+             acl_visibility TEXT NOT NULL,
+             acl_read_permission TEXT NOT NULL,
+             created_by BLOB NOT NULL,
+             created_at TEXT NOT NULL,
+             FOREIGN KEY (tenant_id, organization_id)
+                 REFERENCES organizations(tenant_id, id)
+         );",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let tenant_id = Uuid::now_v7();
+    let organization_id = Uuid::now_v7();
+    let attachment_id = Uuid::now_v7();
+    let source_id = Uuid::now_v7();
+    let actor_id = Uuid::now_v7();
+    let object_key = format!("objects/{}", "a".repeat(32));
+    let sha256 = "b".repeat(64);
+    sqlx::query("INSERT INTO tenants(id) VALUES (?)")
+        .bind(tenant_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO organizations(id, tenant_id) VALUES (?, ?)")
+        .bind(organization_id)
+        .bind(tenant_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO attachments (
+             id, tenant_id, organization_id, source_type, source_id, original_name,
+             object_key, sha256, size_bytes, mime_type, acl_visibility,
+             acl_read_permission, created_by, created_at
+         ) VALUES (?, ?, ?, 'sales_order', ?, 'before.pdf', ?, ?, 12,
+             'application/pdf', 'organization', 'sales.order.manage', ?, '2026-11-25T00:00:00Z')",
+    )
+    .bind(attachment_id)
+    .bind(tenant_id)
+    .bind(organization_id)
+    .bind(source_id)
+    .bind(&object_key)
+    .bind(&sha256)
+    .bind(actor_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    sqlx::raw_sql(include_str!(
+        "../migrations/sqlite/0045_purchase_order_attachments.sql"
+    ))
+    .execute(&pool)
+    .await
+    .unwrap();
+    let retained: (String, String, i64, String) = sqlx::query_as(
+        "SELECT original_name, object_key, size_bytes, created_at FROM attachments WHERE id = ?",
+    )
+    .bind(attachment_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        retained,
+        (
+            "before.pdf".into(),
+            object_key,
+            12,
+            "2026-11-25T00:00:00Z".into()
+        )
+    );
+    assert!(
+        sqlx::query("UPDATE attachments SET original_name = 'changed.pdf' WHERE id = ?")
+            .bind(attachment_id)
+            .execute(&pool)
+            .await
+            .is_err()
+    );
+    assert!(sqlx::query("DELETE FROM attachments WHERE id = ?")
+        .bind(attachment_id)
+        .execute(&pool)
+        .await
+        .is_err());
+
+    let purchase_attachment_id = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO attachments (
+             id, tenant_id, organization_id, source_type, source_id, original_name,
+             object_key, sha256, size_bytes, mime_type, acl_visibility,
+             acl_read_permission, created_by, created_at
+         ) VALUES (?, ?, ?, 'purchase_order', ?, 'po.pdf', ?, ?, 12,
+             'application/pdf', 'organization', 'purchase.order.manage', ?, '2026-11-25T00:00:00Z')",
+    )
+    .bind(purchase_attachment_id)
+    .bind(tenant_id)
+    .bind(organization_id)
+    .bind(source_id)
+    .bind(format!("objects/{}", "c".repeat(32)))
+    .bind("d".repeat(64))
+    .bind(actor_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let violations: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pragma_foreign_key_check")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(violations, 0);
+    pool.close().await;
 }
 
 #[tokio::test]

@@ -10,16 +10,23 @@ publish.workspace = true
 # 不依赖任何具体数据库、UI 或 HTTP 框架。
 [dependencies]
 argon2 = { version = "0.5", features = ["password-hash"] }
+calamine = "0.31"
+csv = "1.4"
 rand = "0.8"
 async-trait.workspace = true
 hex.workspace = true
+lopdf = "0.36"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 rust_decimal.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
 time.workspace = true
+tokio = { workspace = true, features = ["sync", "time"] }
+tracing.workspace = true
 uuid.workspace = true
+zip = { version = "0.6", default-features = false, features = ["deflate"] }
 
 [dev-dependencies]
 cablepilot-storage.workspace = true

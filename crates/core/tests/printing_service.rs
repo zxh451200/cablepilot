@@ -14,7 +14,9 @@ use cablepilot_core::domain::purchase::{
     FinanceDirection, FinanceDocument, FinanceStatus, GoodsReceipt, GoodsReceiptLine,
     GoodsReceiptStatus, NewPurchaseOrderLine, PurchaseOrderStatus,
 };
+use cablepilot_core::domain::quality::QualityInspection;
 use cablepilot_core::domain::quantity::{Meters, Money};
+use cablepilot_core::domain::quote::NewQuoteLine;
 use cablepilot_core::domain::reel::{CableReel, NewReel, QualityStatus};
 use cablepilot_core::domain::sales::{
     NewSalesOrderLine, SalesDelivery, SalesDeliveryLine, SalesOrderStatus,
@@ -23,11 +25,12 @@ use cablepilot_core::repository::Database;
 use cablepilot_core::services::inventory::CreateTransferOrderCommand;
 use cablepilot_core::services::printing::{
     PreparePrintCommand, PrintService, GOODS_RECEIPT_TEMPLATE_ID, PARTNER_STATEMENT_TEMPLATE_ID,
-    PURCHASE_ORDER_TEMPLATE_ID, REEL_TEMPLATE_ID, SALES_DELIVERY_TEMPLATE_ID,
-    STOCK_COUNT_TEMPLATE_ID, TRANSFER_ORDER_TEMPLATE_ID,
+    PURCHASE_ORDER_TEMPLATE_ID, QUALITY_INSPECTION_TEMPLATE_ID, REEL_TEMPLATE_ID,
+    SALES_DELIVERY_TEMPLATE_ID, SALES_QUOTE_TEMPLATE_ID, STOCK_COUNT_TEMPLATE_ID,
+    TRANSFER_ORDER_TEMPLATE_ID,
 };
 use cablepilot_core::services::{
-    InventoryService, PartnerService, PurchaseService, SalesService, SetupService,
+    InventoryService, PartnerService, PurchaseService, QuoteService, SalesService, SetupService,
 };
 use cablepilot_core::AppError;
 use cablepilot_storage::SqliteDatabase;
@@ -254,6 +257,10 @@ struct FirstReleaseFixture {
     reel_version: i64,
     finance_id: uuid::Uuid,
     sales_order_id: uuid::Uuid,
+    quote_id: uuid::Uuid,
+    quote_version: i64,
+    inspection_id: uuid::Uuid,
+    inspection_version: i64,
 }
 
 async fn first_release_fixture() -> FirstReleaseFixture {
@@ -320,6 +327,22 @@ async fn first_release_fixture() -> FirstReleaseFixture {
         .await
         .unwrap();
     let sales_order_line_id = sales_order_lines[0].id;
+    let (quote, _) = QuoteService::new(db.clone(), sales)
+        .create_quote(
+            company.tenant_id,
+            company.organization_id,
+            customer.id,
+            warehouse.id,
+            vec![NewQuoteLine {
+                sku_id: sku.id,
+                quoted_qty: Decimal::from(80),
+                unit_price: Decimal::from(25),
+            }],
+            Some("2026-12-31".into()),
+            Some("首版报价打印备注".into()),
+        )
+        .await
+        .unwrap();
     let reel = CableReel::receive(NewReel {
         tenant_id: company.tenant_id,
         sku_id: sku.id,
@@ -391,9 +414,19 @@ async fn first_release_fixture() -> FirstReleaseFixture {
         cost_value: Money::new(Decimal::from(750), "cost_value").unwrap(),
         quality_status: QualityStatus::Released,
     };
+    let inspection = QualityInspection::submit(
+        company.tenant_id,
+        company.organization_id,
+        reel.id,
+        "首版质检打印原因".into(),
+        UserId::new_v4(),
+        time::OffsetDateTime::now_utc(),
+    )
+    .unwrap();
     let mut tx = db.begin().await.unwrap();
     tx.insert_warehouse(&other_warehouse).await.unwrap();
     tx.insert_reel(&reel).await.unwrap();
+    tx.insert_quality_inspection(&inspection).await.unwrap();
     tx.commit().await.unwrap();
     let transfer = InventoryService::new(db.clone())
         .create_transfer_order(CreateTransferOrderCommand {
@@ -460,6 +493,10 @@ async fn first_release_fixture() -> FirstReleaseFixture {
         reel_version: reel.version,
         finance_id: finance.id,
         sales_order_id: sales_order.id,
+        quote_id: quote.id,
+        quote_version: quote.version,
+        inspection_id: inspection.id,
+        inspection_version: inspection.version,
     }
 }
 
@@ -1071,6 +1108,18 @@ async fn first_release_documents_freeze_contract_and_redact_sensitive_fields() {
     let actor = test_actor(fixture.company.tenant_id, fixture.company.organization_id);
     let sources = [
         (
+            PrintSourceType::SalesQuote,
+            fixture.quote_id,
+            fixture.quote_version,
+            SALES_QUOTE_TEMPLATE_ID,
+        ),
+        (
+            PrintSourceType::QualityInspection,
+            fixture.inspection_id,
+            fixture.inspection_version,
+            QUALITY_INSPECTION_TEMPLATE_ID,
+        ),
+        (
             PrintSourceType::GoodsReceipt,
             fixture.receipt_id,
             fixture.receipt_version,
@@ -1136,6 +1185,21 @@ async fn first_release_documents_freeze_contract_and_redact_sensitive_fields() {
         assert_eq!(dto["document"]["version"], version);
         assert!(!dto["lines"].as_array().unwrap().is_empty());
         match source_type {
+            PrintSourceType::SalesQuote => {
+                assert_eq!(dto["document_type"], "sales_quote");
+                assert_eq!(dto["document"]["valid_until"], "2026-12-31");
+                assert_eq!(dto["customer"]["phone"], "13700000000");
+                assert_eq!(dto["lines"][0]["quoted_qty"], "80");
+                assert_eq!(dto["lines"][0]["unit_price"], "25");
+                assert_eq!(dto["total_amount"], "2000");
+            }
+            PrintSourceType::QualityInspection => {
+                assert_eq!(dto["document_type"], "quality_inspection");
+                assert_eq!(dto["reel"]["reel_code"], "FIRST-REEL-001");
+                assert_eq!(dto["inspection"]["reason"], "首版质检打印原因");
+                assert_eq!(dto["lines"][0]["remaining_length"], "500");
+                assert!(dto["inspection"]["approved_by"].is_null());
+            }
             PrintSourceType::GoodsReceipt => {
                 assert_eq!(dto["document_type"], "goods_receipt");
                 assert_eq!(dto["supplier"]["phone"], "13600000000");
@@ -1209,6 +1273,9 @@ async fn first_release_documents_freeze_contract_and_redact_sensitive_fields() {
         if source_type == PrintSourceType::Reel {
             assert!(dto["reel"].get("cost_value").is_none());
         }
+        if source_type == PrintSourceType::SalesQuote {
+            assert!(dto["customer"]["phone"].is_null());
+        }
         if source_type == PrintSourceType::GoodsReceipt {
             assert!(dto["supplier"]["phone"].is_null());
         }
@@ -1223,6 +1290,18 @@ async fn first_release_sources_enforce_operation_permission_scope_and_versions()
     let fixture = first_release_fixture().await;
     let actor = test_actor(fixture.company.tenant_id, fixture.company.organization_id);
     let sources = [
+        (
+            PrintSourceType::SalesQuote,
+            fixture.quote_id,
+            fixture.quote_version,
+            permission::SALES_MANAGE,
+        ),
+        (
+            PrintSourceType::QualityInspection,
+            fixture.inspection_id,
+            fixture.inspection_version,
+            permission::INVENTORY_VIEW,
+        ),
         (
             PrintSourceType::GoodsReceipt,
             fixture.receipt_id,

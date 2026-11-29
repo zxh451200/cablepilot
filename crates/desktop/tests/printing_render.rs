@@ -80,6 +80,8 @@ fn prepare_snapshot(
         dto,
         PrintTemplateRef {
             template_id: Uuid::from_u128(match source_type {
+                PrintSourceType::SalesQuote => 0x8ac4e62f_7b19_4d86_a30d_f64b39d7c521,
+                PrintSourceType::QualityInspection => 0xf27b8c15_90a6_4f2d_b1a7_5e42c3d986ab,
                 PrintSourceType::SalesOrder => 0x7d8511b4_d9a2_4b32_9d44_3fd7272db610,
                 PrintSourceType::PurchaseOrder => 0xb0be1d1c_9a6f_4c86_8d42_b732d54c8c21,
                 PrintSourceType::GoodsReceipt => 0x18b4d7ca_4658_4f6a_9db1_14dcad781201,
@@ -88,9 +90,6 @@ fn prepare_snapshot(
                 PrintSourceType::Reel => 0xc761a935_04d8_4b6f_8a9e_0fe343a51104,
                 PrintSourceType::StockCount => 0x2af8_b465_03c1_47de_a75d_81c2_c7bb_9105,
                 PrintSourceType::PartnerStatement => 0xe5a9134d_78d2_4c68_b6f0_12b8547ea906,
-                PrintSourceType::SalesQuote | PrintSourceType::QualityInspection => {
-                    unreachable!("unsupported render fixture source")
-                }
             }),
             template_version: 1,
         },
@@ -176,6 +175,16 @@ fn purchase_snapshot(
 
 fn extended_dto(document_type: &str, line_count: usize) -> serde_json::Value {
     let line = match document_type {
+        "sales_quote" => json!({
+            "line_no": 1, "sku_code": "YJV-3×6", "name": "交联聚乙烯绝缘聚氯乙烯护套电力电缆",
+            "unit": "m", "quoted_qty": "800", "unit_price": "25.50", "amount": "20400.00"
+        }),
+        "quality_inspection" => json!({
+            "line_no": 1, "sku_code": "YJV-3×6", "name": "交联聚乙烯绝缘聚氯乙烯护套电力电缆",
+            "unit": "m", "reel_code": "R-202611-005", "lot_code": "L-261132",
+            "original_length": "1000", "remaining_length": "760", "reserved_length": "0",
+            "quality_status": "quarantined", "status": "frozen"
+        }),
         "goods_receipt" => json!({
             "line_no": 1, "sku_code": "NH-YJV-4×16", "name": "耐火交联聚乙烯绝缘聚氯乙烯护套电力电缆",
             "unit": "m", "specification": "4×16 mm²", "reel_code": "R-202611-001", "lot_code": "L-261128",
@@ -224,6 +233,23 @@ fn extended_dto(document_type: &str, line_count: usize) -> serde_json::Value {
         "lines": lines,
     });
     match document_type {
+        "sales_quote" => {
+            dto["document"]["valid_until"] = json!("2026-12-31");
+            dto["customer"] = json!({ "legal_name": "华东建设工程有限公司", "code": "C-001" });
+            dto["warehouse"] = json!({ "code": "WH-02", "name": "二号成品仓" });
+            dto["total_amount"] = json!("20400.00");
+        }
+        "quality_inspection" => {
+            dto["warehouse"] = json!({ "code": "WH-02", "name": "二号成品仓" });
+            dto["reel"] = json!({
+                "id": new_id(), "reel_code": "R-202611-005", "lot_code": "L-261132"
+            });
+            dto["inspection"] = json!({
+                "submitted_by": new_id(), "submitted_at": "2026-11-28T09:30:00Z",
+                "approved_by": new_id(), "decided_at": "2026-11-28T10:00:00Z",
+                "decision_reason": "外观与长度复核合格", "scrap_disposition": null
+            });
+        }
         "goods_receipt" => {
             dto["supplier"] = json!({ "legal_name": "华东线材供应有限公司", "code": "S-001", "phone": "13800001111" });
             dto["warehouse"] = json!({ "code": "WH-01", "name": "一号原料仓" });
@@ -987,9 +1013,109 @@ fn extended_templates_reject_malformed_dtos_and_tampering() {
 }
 
 #[test]
+fn sales_quote_renders_validity_and_redacts_prices() {
+    let rendered = render_snapshot(&extended_snapshot(
+        "sales_quote",
+        a4(),
+        PrintOrientation::Portrait,
+        1,
+    ))
+    .unwrap();
+    let text = rendered_joined(&rendered);
+    for expected in [
+        "销售报价",
+        "华东建设工程有限公司",
+        "有效期至",
+        "2026-12-31",
+        "报价数量",
+        "800",
+        "单价",
+        "25.50",
+        "¥ 20400.00",
+        "客户确认：____________",
+    ] {
+        assert!(text.contains(expected), "missing: {expected}");
+    }
+    assert_page_numbers(&rendered);
+
+    let mut dto = extended_dto("sales_quote", 1);
+    for line in dto["lines"].as_array_mut().unwrap() {
+        line.as_object_mut().unwrap().remove("unit_price");
+        line.as_object_mut().unwrap().remove("amount");
+    }
+    dto.as_object_mut().unwrap().remove("total_amount");
+    let rendered = render_snapshot(&extended_snapshot_with_dto(
+        "sales_quote",
+        dto,
+        a5(),
+        PrintOrientation::Landscape,
+    ))
+    .unwrap();
+    let text = rendered_text(&rendered);
+    for absent in ["单价", "金额", "合计金额", "25.50", "20400.00"] {
+        assert!(!text.iter().any(|value| value.contains(absent)));
+    }
+    assert_page_numbers(&rendered);
+}
+
+#[test]
+fn quality_inspection_renders_reel_and_approval_evidence() {
+    let rendered = render_snapshot(&extended_snapshot(
+        "quality_inspection",
+        a4(),
+        PrintOrientation::Portrait,
+        1,
+    ))
+    .unwrap();
+    let text = rendered_joined(&rendered);
+    for expected in [
+        "质量检验单",
+        "R-202611-005",
+        "L-261132",
+        "提交人",
+        "审批人",
+        "审批原因",
+        "外观与长度复核合格",
+        "原长度",
+        "1000",
+        "剩余长度",
+        "760",
+        "质量",
+        "quarantined",
+        "审批：________________",
+    ] {
+        assert!(text.contains(expected), "missing: {expected}");
+    }
+    assert_page_numbers(&rendered);
+
+    let mut dto = extended_dto("quality_inspection", 1);
+    for field in [
+        "approved_by",
+        "decided_at",
+        "decision_reason",
+        "scrap_disposition",
+    ] {
+        dto["inspection"][field] = json!(null);
+    }
+    dto["document"]["status"] = json!("pending_approval");
+    let rendered = render_snapshot(&extended_snapshot_with_dto(
+        "quality_inspection",
+        dto,
+        a5(),
+        PrintOrientation::Landscape,
+    ))
+    .unwrap();
+    let text = rendered_joined(&rendered);
+    assert!(text.contains("pending_approval"));
+    assert!(!text.contains("审批人"));
+    assert!(!text.contains("外观与长度复核合格"));
+    assert_page_numbers(&rendered);
+}
+
+#[test]
 fn unsupported_extended_document_type_and_missing_glyphs_are_rejected() {
     let mut dto = extended_dto("goods_receipt", 1);
-    dto["document_type"] = json!("quality_inspection");
+    dto["document_type"] = json!("future_document");
     let snapshot =
         extended_snapshot_with_dto("goods_receipt", dto, a4(), PrintOrientation::Portrait);
     let error = render_snapshot(&snapshot).unwrap_err().to_string();

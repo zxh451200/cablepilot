@@ -81,7 +81,8 @@ enum PanelMessage {
     Error(String),
 }
 
-const FIRST_RELEASE_SOURCES: [PrintSourceType; 8] = [
+const FIRST_RELEASE_SOURCES: [PrintSourceType; 10] = [
+    PrintSourceType::SalesQuote,
     PrintSourceType::SalesOrder,
     PrintSourceType::PurchaseOrder,
     PrintSourceType::GoodsReceipt,
@@ -90,6 +91,7 @@ const FIRST_RELEASE_SOURCES: [PrintSourceType; 8] = [
     PrintSourceType::StockCount,
     PrintSourceType::PartnerStatement,
     PrintSourceType::Reel,
+    PrintSourceType::QualityInspection,
 ];
 
 fn source_label(source_type: PrintSourceType) -> &'static str {
@@ -109,6 +111,7 @@ fn source_label(source_type: PrintSourceType) -> &'static str {
 
 fn source_available(access: &WorkspaceAccess, source_type: PrintSourceType) -> bool {
     let (required, module): (&[&str], &str) = match source_type {
+        PrintSourceType::SalesQuote => (&[permission::SALES_MANAGE], "quotes"),
         PrintSourceType::SalesOrder => (&[permission::SALES_MANAGE], "sales"),
         PrintSourceType::PurchaseOrder => (&[permission::PURCHASE_MANAGE], "purchase"),
         PrintSourceType::GoodsReceipt => (
@@ -125,8 +128,9 @@ fn source_available(access: &WorkspaceAccess, source_type: PrintSourceType) -> b
             "warehouses",
         ),
         PrintSourceType::PartnerStatement => (&[permission::FINANCE_VIEW], "partners"),
-        PrintSourceType::Reel => (&[permission::INVENTORY_VIEW], "reels"),
-        PrintSourceType::SalesQuote | PrintSourceType::QualityInspection => return false,
+        PrintSourceType::Reel | PrintSourceType::QualityInspection => {
+            (&[permission::INVENTORY_VIEW], "reels")
+        }
     };
     access.can(permission::PRINT_DOCUMENT)
         && required.iter().all(|required| access.can(required))
@@ -146,7 +150,10 @@ fn signoff_hint(source_type: PrintSourceType) -> &'static str {
         PrintSourceType::StockCount => "打印件含盘点复核栏；实际库存以盘点结果为准。",
         PrintSourceType::PartnerStatement => "打印件含往来对账确认栏；实际结算以财务核销记录为准。",
         PrintSourceType::Reel => "打印件含盘号复核栏；实际库存以当前盘台账为准。",
-        PrintSourceType::SalesQuote | PrintSourceType::QualityInspection => "此来源暂未开放打印。",
+        PrintSourceType::SalesQuote => "打印件含客户确认栏；实际成交以销售订单为准。",
+        PrintSourceType::QualityInspection => {
+            "打印件含检验与审批记录；实际质量结论以系统中的审批记录为准。"
+        }
     }
 }
 
@@ -1194,12 +1201,37 @@ fn source_version(wb: &Workbench, source_type: PrintSourceType, document_id: Uui
             .iter()
             .find(|reel| reel.id == document_id)
             .map(|reel| reel.version),
-        PrintSourceType::SalesQuote | PrintSourceType::QualityInspection => None,
+        PrintSourceType::SalesQuote => wb
+            .sales_quotes
+            .iter()
+            .find(|(quote, _)| quote.id == document_id)
+            .map(|(quote, _)| quote.version),
+        PrintSourceType::QualityInspection => wb
+            .quality_inspections
+            .iter()
+            .find(|inspection| inspection.id == document_id)
+            .map(|inspection| inspection.version),
     }
 }
 
 fn document_entries(wb: &Workbench, source_type: PrintSourceType) -> Vec<(Uuid, String, String)> {
     match source_type {
+        PrintSourceType::SalesQuote => wb
+            .sales_quotes
+            .iter()
+            .map(|(quote, lines)| {
+                (
+                    quote.id,
+                    quote.document_no.clone(),
+                    format!(
+                        "{} · {} 行 · v{}",
+                        partner_name(&wb.partners, Some(quote.customer_id), "未知客户"),
+                        lines.len(),
+                        quote.version
+                    ),
+                )
+            })
+            .collect(),
         PrintSourceType::SalesOrder => wb
             .sales_orders
             .iter()
@@ -1339,7 +1371,31 @@ fn document_entries(wb: &Workbench, source_type: PrintSourceType) -> Vec<(Uuid, 
                 )
             })
             .collect(),
-        PrintSourceType::SalesQuote | PrintSourceType::QualityInspection => Vec::new(),
+        PrintSourceType::QualityInspection => wb
+            .quality_inspections
+            .iter()
+            .map(|inspection| {
+                let reel_code = wb
+                    .reels
+                    .iter()
+                    .find(|reel| reel.id == inspection.reel_id)
+                    .map(|reel| reel.reel_code.clone())
+                    .unwrap_or_else(|| "未知盘号".into());
+                let status = match inspection.status {
+                    cablepilot_core::domain::quality::QualityInspectionStatus::PendingApproval => {
+                        "待审批"
+                    }
+                    cablepilot_core::domain::quality::QualityInspectionStatus::Released => "已放行",
+                    cablepilot_core::domain::quality::QualityInspectionStatus::Scrapped => "已报废",
+                    cablepilot_core::domain::quality::QualityInspectionStatus::Rejected => "已驳回",
+                };
+                (
+                    inspection.id,
+                    format!("QI-{}", inspection.id),
+                    format!("{reel_code} · {status} · v{}", inspection.version),
+                )
+            })
+            .collect(),
     }
 }
 
@@ -1360,8 +1416,9 @@ fn empty_hint(source_type: PrintSourceType, deliveries_loading: bool) -> String 
             "没有可打印的往来伙伴，请先在基础资料中创建伙伴。".into()
         }
         PrintSourceType::Reel => "没有可打印的电缆盘，请先在库存管理中创建盘号。".into(),
-        PrintSourceType::SalesQuote | PrintSourceType::QualityInspection => {
-            "此来源暂未开放打印。".into()
+        PrintSourceType::SalesQuote => "没有可打印的销售报价，请先在报价管理中创建。".into(),
+        PrintSourceType::QualityInspection => {
+            "没有可打印的质量检验单，请先在质量管理中提交检查。".into()
         }
     }
 }

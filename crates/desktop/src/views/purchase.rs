@@ -5,6 +5,7 @@
 
 use crate::app::CablePilotApp;
 use crate::theme::{self, color};
+use crate::views::attachments;
 use crate::workbench::{field, section_title};
 use cablepilot_core::domain::partner::PartnerType;
 use cablepilot_core::domain::purchase::{GoodsReceiptStatus, PurchaseOrderStatus};
@@ -33,8 +34,11 @@ pub struct PurchaseForm {
     supplier_id: Option<Uuid>,
     /// 选中的订单（建收货单用）。
     selected_order: Option<Uuid>,
+    /// 附件面板独立选择，避免收货表单清除附件待重试请求。
+    attachment_order: Option<Uuid>,
     /// 收货草稿行。
     receipt_lines: Vec<ReceiptDraftLine>,
+    pub(crate) attachments: crate::views::attachments::AttachmentPanel,
 }
 
 struct OrderDraftLine {
@@ -143,6 +147,23 @@ pub fn render(
         let version = order.version;
         let line_count = lines.len();
         let mut actions = div().flex().flex_row().flex_wrap().gap_1();
+        actions = actions.child(action_button(
+            format!("po-attachments-{order_id}"),
+            "附件",
+            cx,
+            move |app, cx| {
+                let wb = app.workbench.as_mut().unwrap();
+                if wb.purchase_form.attachments.is_blocking()
+                    && wb.purchase_form.attachment_order != Some(order_id)
+                {
+                    wb.set_error("附件正在处理或上传结果待确认，暂不能切换采购订单。");
+                    cx.notify();
+                    return;
+                }
+                wb.purchase_form.attachment_order = Some(order_id);
+                cx.notify();
+            },
+        ));
         if order.status == PurchaseOrderStatus::Draft {
             actions = actions
                 .child(action_button(
@@ -212,6 +233,30 @@ pub fn render(
     if wb.purchase_orders.is_empty() {
         order_table = order_table.child(empty_hint("还没有采购订单。在下面建单：选供应商、填行（商品 / 盘数 / 每盘长度 / 每盘成本），确认后就可以分批收货。"));
     }
+
+    let selected_purchase_order = wb.purchase_form.attachment_order.and_then(|selected_id| {
+        wb.purchase_orders
+            .iter()
+            .find(|(order, _)| order.id == selected_id)
+            .map(|(order, _)| (order.document_no.clone(), order.id))
+    });
+    let selected_order_attachments = if let Some((document_no, order_id)) = selected_purchase_order
+    {
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(section_title(&format!("采购订单附件 · {document_no}")))
+            .child(attachments::render(
+                wb,
+                cablepilot_core::domain::attachment::AttachmentSourceType::PurchaseOrder,
+                order_id,
+                cx,
+            ))
+            .into_any_element()
+    } else {
+        div().into_any_element()
+    };
 
     // ---- 建单表单 ----
     let create_order = render_order_form(wb, &suppliers, window, cx);
@@ -287,6 +332,7 @@ pub fn render(
         .gap_2()
         .child(section_title("采购订单"))
         .child(order_table)
+        .child(selected_order_attachments)
         .child(create_order)
         .child(section_title("收货单"))
         .child(receipt_table)

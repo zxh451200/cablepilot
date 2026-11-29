@@ -1,4 +1,4 @@
-//! #56 SQLite 货架、库位与同仓移库存储契约。
+//! #56 货架、库位、同仓移库与盘号事件范围存储契约。
 
 use super::{d, Database};
 use cablepilot_core::domain::ids::{new_id, OrganizationId};
@@ -6,9 +6,10 @@ use cablepilot_core::domain::inventory::{BalanceKey, MovementKind};
 use cablepilot_core::domain::location::{
     ReelLocationMove, ReelLocationMoveStatus, WarehouseLocation, WarehouseLocationId, WarehouseRack,
 };
-use cablepilot_core::domain::master::Warehouse;
+use cablepilot_core::domain::master::{Company, Warehouse};
 use cablepilot_core::domain::quantity::Money;
 use cablepilot_core::domain::reel::{CableReel, QualityStatus};
+use cablepilot_core::repository::ReelEvent;
 use cablepilot_core::services::inventory::ReceiveReelCommand;
 use cablepilot_core::services::location::{
     CreateReelLocationMoveCommand, CreateWarehouseLocationCommand, CreateWarehouseRackCommand,
@@ -234,6 +235,157 @@ fn post_move(
         posted_by: new_id(),
         idempotency_key: key.into(),
     }
+}
+
+fn location_scope_event(
+    ctx: &Context,
+    reel: &CableReel,
+    from_location_id: Option<WarehouseLocationId>,
+    to_location_id: Option<WarehouseLocationId>,
+) -> ReelEvent {
+    ReelEvent {
+        id: new_id(),
+        tenant_id: ctx.tenant_id,
+        reel_id: reel.id,
+        event_type: "location_scope_probe".into(),
+        source_document_type: "location_scope_test".into(),
+        source_document_id: new_id(),
+        length_delta_m: Decimal::ZERO,
+        loss_length_m: Decimal::ZERO,
+        reservation_id: None,
+        reservation_delta_m: Decimal::ZERO,
+        blocked_delta_m: Decimal::ZERO,
+        from_warehouse_id: None,
+        to_warehouse_id: None,
+        from_location_id,
+        to_location_id,
+        reason: Some("库位范围回归".into()),
+        actor_user_id: None,
+        occurred_at: OffsetDateTime::UNIX_EPOCH,
+    }
+}
+
+async fn foreign_tenant_location(ctx: &Context) -> WarehouseLocation {
+    let company = Company {
+        tenant_id: new_id(),
+        organization_id: new_id(),
+        name: "库位跨租户测试公司".into(),
+    };
+    let warehouse = Warehouse {
+        id: new_id(),
+        tenant_id: company.tenant_id,
+        organization_id: company.organization_id,
+        code: format!("WH-LOC-FOREIGN-{}", Uuid::now_v7()),
+        name: "库位跨租户测试仓".into(),
+    };
+    let mut tx = ctx.db.begin().await.unwrap();
+    tx.insert_company(&company).await.unwrap();
+    tx.insert_warehouse(&warehouse).await.unwrap();
+    tx.commit().await.unwrap();
+    let rack = ctx
+        .inventory
+        .create_warehouse_rack(CreateWarehouseRackCommand {
+            tenant_id: company.tenant_id,
+            organization_id: company.organization_id,
+            warehouse_id: warehouse.id,
+            code: "RACK-FOREIGN".into(),
+            name: "跨租户货架".into(),
+            idempotency_key: format!("rack-foreign-{}", Uuid::now_v7()),
+            actor_user_id: None,
+        })
+        .await
+        .unwrap();
+    create_location(
+        &ctx.inventory,
+        company.tenant_id,
+        company.organization_id,
+        warehouse.id,
+        rack.id,
+        None,
+        "FOREIGN-01",
+    )
+    .await
+}
+
+async fn reel_event_location_scope_regression(ctx: &Context, reel: &CableReel) {
+    let foreign_tenant = foreign_tenant_location(ctx).await;
+    let before = ctx
+        .db
+        .list_reel_events(ctx.tenant_id, reel.id)
+        .await
+        .unwrap();
+    let mut invalid_events = vec![
+        location_scope_event(ctx, reel, Some(ctx.foreign_id), None),
+        location_scope_event(ctx, reel, None, Some(ctx.foreign_id)),
+        location_scope_event(ctx, reel, Some(ctx.foreign_id), Some(ctx.destination_id)),
+        location_scope_event(ctx, reel, Some(ctx.source_id), Some(ctx.foreign_id)),
+        location_scope_event(ctx, reel, Some(foreign_tenant.id), None),
+        location_scope_event(ctx, reel, None, Some(foreign_tenant.id)),
+    ];
+    let mut wrong_reel_tenant = location_scope_event(ctx, reel, Some(ctx.source_id), None);
+    wrong_reel_tenant.tenant_id = foreign_tenant.tenant_id;
+    invalid_events.push(wrong_reel_tenant);
+
+    // 合法事件先写入、非法事件随后失败，整个事务必须回滚。
+    let atomic_valid = location_scope_event(ctx, reel, Some(ctx.source_id), None);
+    let mut tx = ctx.db.begin().await.unwrap();
+    tx.append_reel_event(&atomic_valid).await.unwrap();
+    assert!(tx.append_reel_event(&invalid_events[0]).await.is_err());
+    drop(tx);
+    assert_eq!(
+        ctx.db
+            .list_reel_events(ctx.tenant_id, reel.id)
+            .await
+            .unwrap(),
+        before,
+        "非法库位事件必须回滚同一事务中的合法事件"
+    );
+
+    // 每个非空侧都要独立校验，不能因另一侧为 NULL 或合法而放行。
+    for event in &invalid_events {
+        let mut tx = ctx.db.begin().await.unwrap();
+        assert!(
+            tx.append_reel_event(event).await.is_err(),
+            "非法库位事件不应写入: {event:?}"
+        );
+        // 不提交，避免不同数据库对错误后的事务状态产生差异。
+    }
+
+    let valid_events = vec![
+        location_scope_event(ctx, reel, None, None),
+        location_scope_event(ctx, reel, Some(ctx.source_id), None),
+        location_scope_event(ctx, reel, None, Some(ctx.destination_id)),
+        location_scope_event(ctx, reel, Some(ctx.source_id), Some(ctx.destination_id)),
+    ];
+    let mut tx = ctx.db.begin().await.unwrap();
+    for event in &valid_events {
+        tx.append_reel_event(event).await.unwrap();
+    }
+    tx.commit().await.unwrap();
+
+    let after = ctx
+        .db
+        .list_reel_events(ctx.tenant_id, reel.id)
+        .await
+        .unwrap();
+    assert_eq!(after.len(), before.len() + valid_events.len());
+    for event in &valid_events {
+        assert_eq!(
+            after.iter().find(|stored| stored.id == event.id),
+            Some(event),
+            "合法单边、双边和无库位事件必须完整往返"
+        );
+    }
+    for event in &invalid_events {
+        assert!(after.iter().all(|stored| stored.id != event.id));
+    }
+}
+
+/// 两种数据库共用的 reel_events 单边库位与范围校验回归。
+pub async fn reel_event_location_scope_contract(db: Arc<dyn Database>) {
+    let ctx = context(db).await;
+    let reel = receive(&ctx, "LOCATION-EVENT-SCOPE").await;
+    reel_event_location_scope_regression(&ctx, &reel).await;
 }
 
 /// 货架/库位隔离、带库位入库、移库守恒、CAS 与失败回滚。
@@ -560,4 +712,6 @@ pub async fn sqlite_location_storage_contract(db: Arc<dyn Database>, db_path: &s
         1,
         "失败过账只能保留原有入库流水"
     );
+
+    reel_event_location_scope_regression(&ctx, &reel).await;
 }

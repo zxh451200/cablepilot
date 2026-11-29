@@ -17,8 +17,10 @@ use anyhow::{bail, Context};
 use cablepilot_core::ai::AiToolRegistry;
 use cablepilot_core::export::ExportService;
 use cablepilot_core::services::{
-    AttachmentService, FinanceService, FulfillmentService, IdentityService, InventoryService,
-    PartnerService, PurchaseService, QualityService, SalesService, SetupService, ShipmentService,
+    AttachmentService, AuditOutboxHandler, BackgroundJobHandler, BackgroundService,
+    BackgroundWorker, FinanceService, FulfillmentService, IdentityService, InventoryService,
+    OutboxWorker, PartnerService, PurchaseService, QualityService, SalesService, SetupService,
+    ShipmentService,
 };
 use cablepilot_storage::{FileSystemAttachmentStore, PostgresDatabase};
 use clap::{Parser, Subcommand};
@@ -112,6 +114,45 @@ async fn main() -> anyhow::Result<()> {
             );
 
             let inventory = InventoryService::new(db.clone());
+            let export_dir =
+                std::env::var("CABLEPILOT_EXPORT_DIR").unwrap_or_else(|_| "./exports".into());
+            let background = BackgroundService::new(db.clone());
+            let background_worker = BackgroundWorker::new(background, 30);
+            let export_handler: Arc<dyn BackgroundJobHandler> =
+                Arc::new(routes::ExportJobHandler::new(
+                    ExportService::new(db.clone()),
+                    export_dir.clone().into(),
+                ));
+            let worker_tenant = company.tenant_id;
+            tokio::spawn(async move {
+                loop {
+                    if let Err(error) = background_worker.recover(worker_tenant, 100).await {
+                        tracing::error!(%error, "background job recovery failed");
+                    }
+                    if let Err(error) = background_worker
+                        .run_once(worker_tenant, "export.csv", 4, export_handler.clone())
+                        .await
+                    {
+                        tracing::error!(%error, "background job worker iteration failed");
+                    }
+                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                }
+            });
+            let outbox_worker = OutboxWorker::new(db.clone(), 30, 50);
+            let outbox_handler: Arc<dyn cablepilot_core::services::OutboxHandler> =
+                Arc::new(AuditOutboxHandler::new(db.clone()));
+            let outbox_tenant = company.tenant_id;
+            tokio::spawn(async move {
+                loop {
+                    if let Err(error) = outbox_worker
+                        .run_once(outbox_tenant, outbox_handler.clone())
+                        .await
+                    {
+                        tracing::error!(%error, "outbox worker iteration failed");
+                    }
+                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                }
+            });
             let state = state::AppState {
                 company: company.clone(),
                 setup,
@@ -127,8 +168,7 @@ async fn main() -> anyhow::Result<()> {
                 upload_slots: Arc::new(tokio::sync::Semaphore::new(2)),
                 ai_tools: AiToolRegistry::new(db.clone()),
                 export: ExportService::new(db.clone()),
-                export_dir: std::env::var("CABLEPILOT_EXPORT_DIR")
-                    .unwrap_or_else(|_| "./exports".into()),
+                export_dir,
                 identity,
                 bootstrap_token: Some(Arc::new(token)),
                 bootstrap_context: cablepilot_core::domain::identity::AuthContext {

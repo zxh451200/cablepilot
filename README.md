@@ -11,6 +11,7 @@
 | 用途 | 组件 | 许可证 |
 |---|---|---|
 | HTTP 服务 | [Axum](https://github.com/tokio-rs/axum)（Rust 里地位类似 Go 的 Gin） | MIT |
+| AI Provider 与 PDF 文本提取 | reqwest（rustls）+ lopdf | MIT / Apache-2.0 |
 | 访问令牌校验、日志中间件 | [tower-http](https://github.com/tower-rs/tower-http) | MIT |
 | 命令行参数 | [clap](https://github.com/clap-rs/clap) | MIT / Apache-2.0 |
 | 数据库 | [SQLx](https://github.com/launchbadge/sqlx) + SQLite（单机）/ PostgreSQL（企业） | MIT / Apache-2.0 |
@@ -22,6 +23,7 @@
 | 本机数据目录 | [directories](https://github.com/dirs-dev/directories-rs) | MIT / Apache-2.0 |
 | 精确数值 | [rust_decimal](https://github.com/paupino/rust-decimal) | MIT |
 | 序列化 / 时间 / ID | serde、time、uuid | MIT / Apache-2.0 |
+| Excel/CSV 导入与压缩包边界检查 | calamine、csv、zip | MIT / Apache-2.0 |
 
 不使用 GPL / AGPL / SSPL / 需要商业授权的组件（规格 0.1 第 10 条）。
 引入新依赖前先核对许可证，并在本表补一行。
@@ -97,6 +99,8 @@ cablepilot/
 - **盘点调整**：盘盈/盘亏差异过账（长度、成本按比例同步、流水与事件）
 - **报表**：销售/采购/库存/财务四块实时汇总
 - **AI Typed Tool Registry**（规格 28）：5 个工具（库存汇总/盘号查询/订单汇总/财务汇总/配盘建议草稿），schema 化参数 + 权限 + 审计；AI 不接触 SQL，草稿需人工确认
+- **AI Provider 与持久化 RAG**：OpenAI 兼容/Ollama 适配器，默认确定性离线模式；API Key 只从部署环境变量读取。PDF/TXT/CSV 经附件 ACL 授权后切片、 Embedding 并持久化到 SQLite/PostgreSQL；检索返回标题、版本、哈希与字符定位，问答校验引用或证据不足声明，14 项领域评测覆盖金额、配盘、权限、工具拦截与引用完整性
+- **受控期初库存**：CSV/XLSX 模板导入、逐行错误与修复建议、文件哈希防重、录入/审批/过账职责分离、库存余额与流水/盘号事件/审计/Outbox 原子提交，并提供 SKU/仓库/盘号核对报告
 - **CSV 导出**：商品/盘号/应收应付（UTF-8 BOM），服务端 `/export/*` 与桌面端均可
 - **权限体系**：用户（Argon2id）、默认角色目录（6 角色）、14 权限点、登录会话（哈希存储）、每路由权限检查；Business 登录页（用户名密码 / 引导令牌）
 - **迁移**：`cablepilot-server import-solo <sqlite> "企业名"`（目标库必须为空、主数据+盘号账面迁移、原库只读归档）
@@ -224,6 +228,36 @@ cablepilot/
 
    包内包含 `CablePilot.exe`、README、`version.json`、`SHA256SUMS.txt` 和第三方许可；不提供自动升级。
 
+### AI Provider 配置（Business）
+
+未设置 `CABLEPILOT_AI_BASE_URL` 时使用确定性离线 Provider，不向云端发送资料。配置后支持 OpenAI 兼容端点或 Ollama：
+
+```bash
+export CABLEPILOT_AI_BASE_URL=https://your-provider.example/v1
+export CABLEPILOT_AI_PROVIDER=openai_compatible
+export CABLEPILOT_AI_MODEL=your-chat-model
+export CABLEPILOT_AI_EMBEDDING_MODEL=your-embedding-model
+export CABLEPILOT_AI_API_KEY_ENV=CABLEPILOT_AI_API_KEY
+export CABLEPILOT_AI_API_KEY=your-secret
+export CABLEPILOT_AI_TIMEOUT_MS=30000
+export CABLEPILOT_AI_MAX_RETRIES=1
+cargo run -p cablepilot-server -- serve
+```
+
+Ollama 将 `CABLEPILOT_AI_PROVIDER` 设为 `ollama`，`BASE_URL` 设为服务根地址（例如本机 `http://127.0.0.1:11434`，不要带 `/v1`）。密钥不写入业务配置、响应或审计；修改 Provider/嵌入模型后应重新建立知识索引。授权接口位于 `/api/v1/ai/chat`、`/ai/knowledge`、`/ai/knowledge/search`、`/ai/grounded-chat`、`/ai/provider` 与 `/ai/evaluations`。
+
+### PostgreSQL 备份与隔离恢复
+
+以下命令使用 PostgreSQL 官方客户端。Business 备份是数据库、附件元数据和附件对象组成的同一 schema-2 恢复点；备份脚本通过导出快照与附件表共享锁保证一致性，恢复脚本在发布对象目录前逐项核对租户、组织、元数据、对象集合、大小和 SHA-256。旧版仅含数据库的备份不再被恢复脚本接受。
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/backup-postgres.ps1 -DatabaseUrl $env:DATABASE_URL -OutputDirectory backups -AttachmentDirectory $env:ATTACHMENT_DIRECTORY
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/restore-postgres.ps1 -DatabaseUrl $env:RESTORE_DATABASE_URL -BackupPath backups/cablepilot-YYYYMMDDTHHMMSSZ.dump -AttachmentTargetDirectory $env:RESTORE_ATTACHMENT_DIRECTORY
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/test-postgres-recovery.ps1 -SourceDatabaseUrl $env:DATABASE_URL -BackupPath backups/cablepilot-YYYYMMDDTHHMMSSZ.dump
+```
+
+恢复目标库默认必须为空，附件目标目录必须尚不存在，拒绝覆盖和跨租户恢复。演练脚本创建唯一临时库和临时附件目录，逐表比对行数，并比对附件元数据、对象集合及哈希，结束后只删除该脚本创建的临时资源。脚本语法已检查，但当前环境没有 PostgreSQL 18.7 实例，真实备份、PITR 与季度恢复演练仍未实测。
+
 ### 手机扫码入库（Business）
 
 1. 桌面端连接企业服务器，进入「系统设置 → 手机入库」，点击「生成配对二维码」。
@@ -274,7 +308,7 @@ cablepilot/
   盘号扫描、手动录入和网络重试幂等；局域网与 HTTPS 互联网访问复用原有入库、租户、角色和仓库范围校验
 - Business 端到端集成测试：内存 SQLite + 真实 router + HTTP 客户端完成调拨、质量审批等业务闭环
 - **原生 Windows 工作台**：菜单、紧凑侧栏、多标签、数据表与状态栏层级；22 项导航支持展开/折叠并恢复，窗口位置与大小持久化，打印中心可独立于销售模块打开
-- **原生打印中心**：首发覆盖 A4/A5 销售订单、采购订单、收货单、销售出库单、调拨单、盘点工作表、往来对账单与缆盘/余料标签；统一 PrintService 冻结授权脱敏快照、来源/模板版本、参数与规范哈希，支持预览、边距、方向、打印机、份数、PDF 导出和失败重试。PDF 内嵌 Noto Sans SC，Windows 通过 GDI 提交到系统打印后台；`spooled` 仅表示已提交，不代表纸张已打印成功
+- **原生打印中心**：首发覆盖 A4/A5 销售订单、销售报价单、采购订单、收货单、销售出库单、调拨单、盘点工作表、往来对账单、质量检验单与缆盘/余料标签；统一 PrintService 冻结授权脱敏快照、来源/模板版本、参数与规范哈希，支持预览、边距、方向、打印机、份数、PDF 导出和失败重试。PDF 内嵌 Noto Sans SC，Windows 通过 GDI 提交到系统打印后台；`spooled` 仅表示已提交，不代表纸张已打印成功
 - **只读 AI 桌面面板**：通过类型化工具查询库存、盘号、订单、财务与配盘建议草稿，不直接访问 SQL，不执行过账或付款
 
 已知边界：
@@ -284,7 +318,9 @@ cablepilot/
   但不能替代 Business 模式的真实用户认证
 - USB HID 扫码枪的连续扫码、GS1 规则配置与实体扫码设备验证
 - PostgreSQL 真实运行时契约尚未验证（需要测试数据库）；当前通过的是 SQLite 与 HTTP/领域自动化测试
-- Excel/CSV 导入任务、借还/押金、LLM Provider/RAG/评测、任务中心与 Outbox 恢复 Worker、PITR/恢复演练尚未实现
-- 报价单与质检单打印来源仍为占位，未开放完整打印流程
+- Excel/CSV 导入任务、任务中心与 Outbox 恢复 Worker、受控期初库存、AI Provider/持久化 RAG/领域评测已实现；PostgreSQL 备份/隔离恢复脚本已提供但未实测
+- 借还/押金、签名安装包与自动升级、WAL/PITR 配置和真实恢复演练尚未实现
+- 期初库存已完成 Core 与 HTTP 自动化闭环及桌面接线；PostgreSQL 真实库迁移/契约与桌面原生界面实机回归仍待补做
+- 报价单与质检单打印已实现授权、脱敏、版本校验和 PDF 渲染；桌面打印中心实机预览与系统后台打印回归仍待补做
 - 首次启动向导完整鼠标/键盘流程已通过；中文 IME、高 DPI、多显示器、签名安装包与自动升级仍需补充实机 GUI 验证；接口与领域行为以自动化测试为准
 - 因此当前版本是可内测的 2.4.0，不代表产品规格中的所有任务已完成或可正式商用交付

@@ -317,8 +317,8 @@ impl StockPolicy {
             {
                 return Err(invariant("告警与补货策略的库存维度不一致"));
             }
-            if snapshot.as_of < alert.last_detected_at {
-                return Err(invariant("库存快照时间不能早于告警最后检测时间"));
+            if snapshot.as_of < alert.inventory_snapshot.as_of {
+                return Err(invariant("库存快照时间不能早于现有告警证据时间"));
             }
             if snapshot.unit != alert.inventory_snapshot.unit {
                 return Err(invariant("库存快照单位与现有告警不一致"));
@@ -833,6 +833,13 @@ impl PurchaseSuggestion {
         Ok(())
     }
 
+    fn ensure_update_time(&self, updated_at: OffsetDateTime) -> Result<(), DomainError> {
+        if updated_at < self.updated_at {
+            return Err(invariant("采购建议更新时间不能早于当前更新时间"));
+        }
+        Ok(())
+    }
+
     pub fn refresh_open(
         &mut self,
         assessment: StockAssessment,
@@ -845,6 +852,7 @@ impl PurchaseSuggestion {
         if assessment.suggested_qty <= Decimal::ZERO {
             return Err(invariant("采购建议刷新数量必须大于 0"));
         }
+        self.ensure_update_time(updated_at)?;
         self.assessment = assessment;
         self.inventory_snapshot = inventory_snapshot;
         self.updated_at = updated_at;
@@ -856,6 +864,7 @@ impl PurchaseSuggestion {
         if self.status != PurchaseSuggestionStatus::Open {
             return Err(invariant("只有 open 采购建议可以关闭"));
         }
+        self.ensure_update_time(updated_at)?;
         self.status = PurchaseSuggestionStatus::Dismissed;
         self.updated_at = updated_at;
         self.version += 1;
@@ -870,6 +879,7 @@ impl PurchaseSuggestion {
         if self.status != PurchaseSuggestionStatus::Open || self.draft_id.is_some() {
             return Err(invariant("采购建议已转换或已关闭"));
         }
+        self.ensure_update_time(converted_at)?;
         self.status = PurchaseSuggestionStatus::Converted;
         self.draft_id = Some(draft_id);
         self.updated_at = converted_at;
@@ -940,6 +950,9 @@ impl PurchaseRequestDraft {
         }
         if document_no.trim().is_empty() {
             return Err(invariant("采购申请草稿单号不能为空"));
+        }
+        if created_at < suggestion.updated_at {
+            return Err(invariant("采购申请草稿创建时间不能早于建议更新时间"));
         }
         let need_by_date = Some(
             (suggestion.inventory_snapshot.as_of.date()
@@ -1217,18 +1230,23 @@ mod tests {
         let sku = sku(0, 5);
         let policy = policy(&sku, 25, 0, 1);
         let stock = snapshot(20, 2, 5, 5, 3, 4, 0);
+        let assessment = policy.assess(&sku, &stock).unwrap();
         assert_eq!(policy.available(&stock).unwrap(), Decimal::from(13));
-        assert_eq!(
-            policy.assess(&sku, &stock).unwrap().suggested_qty,
-            Decimal::from(5)
-        );
+        assert_eq!(assessment.available, Decimal::from(13));
+        assert_eq!(assessment.incoming, Decimal::from(7));
+        assert_eq!(assessment.raw, Decimal::from(5));
+        assert_eq!(assessment.shortage, Decimal::from(5));
+        assert_eq!(assessment.suggested_qty, Decimal::from(5));
     }
 
     #[test]
     fn suggestion_uses_valid_incoming_then_rounds_minimum_and_multiple_up() {
-        let sku = sku(6, 0);
+        let sku = sku(6, 5);
         let policy = policy(&sku, 17, 10, 4);
         let assessment = policy.assess(&sku, &snapshot(0, 0, 0, 0, 3, 2, 0)).unwrap();
+        assert_eq!(assessment.available, Decimal::ZERO);
+        assert_eq!(assessment.incoming, Decimal::from(5));
+        assert!(assessment.safety_stock_reached);
         assert_eq!(assessment.raw, Decimal::from(12));
         assert_eq!(assessment.shortage, Decimal::from(12));
         assert_eq!(assessment.suggested_qty, Decimal::from(12));
@@ -1269,6 +1287,8 @@ mod tests {
             StockRefreshDecision::Continued { alert } => alert,
             other => panic!("expected continued alert, got {other:?}"),
         };
+        assert_eq!(equal.episode_no, 1);
+        assert_eq!(equal.first_detected_at, at(1));
         let resolved = match policy
             .refresh(&sku, Some(&equal), snapshot(11, 0, 0, 0, 0, 0, 4), 2)
             .unwrap()
@@ -1295,8 +1315,18 @@ mod tests {
             other => panic!("expected resolved alert, got {other:?}"),
         };
         assert!(policy
-            .refresh(&sku, Some(&resolved), snapshot(10, 0, 0, 0, 0, 0, 3), 1)
+            .refresh(&sku, Some(&resolved), snapshot(10, 0, 0, 0, 0, 0, 1), 2)
             .is_err());
+        for invalid_episode in [0, 1] {
+            assert!(policy
+                .refresh(
+                    &sku,
+                    Some(&resolved),
+                    snapshot(10, 0, 0, 0, 0, 0, 3),
+                    invalid_episode,
+                )
+                .is_err());
+        }
         let reopened = match policy
             .refresh(&sku, Some(&resolved), snapshot(10, 0, 0, 0, 0, 0, 3), 2)
             .unwrap()
@@ -1335,6 +1365,31 @@ mod tests {
     }
 
     #[test]
+    fn suggestion_transitions_reject_timestamp_regression() {
+        let sku = sku(0, 10);
+        let policy = policy(&sku, 20, 0, 1);
+        let snap = snapshot(5, 0, 0, 0, 0, 0, 1);
+        let assessment = policy.assess(&sku, &snap).unwrap();
+        let suggestion =
+            PurchaseSuggestion::new(&policy, assessment.clone(), snap.clone(), at(1)).unwrap();
+
+        let mut refreshed = suggestion.clone();
+        assert!(refreshed
+            .refresh_open(assessment.clone(), snap.clone(), at(0))
+            .is_err());
+        assert_eq!(refreshed, suggestion);
+
+        let mut dismissed = suggestion.clone();
+        assert!(dismissed.dismiss(at(0)).is_err());
+        assert_eq!(dismissed, suggestion);
+
+        let mut converted = suggestion;
+        assert!(converted.mark_converted(new_id(), at(0)).is_err());
+        assert_eq!(converted.status, PurchaseSuggestionStatus::Open);
+        assert_eq!(converted.version, 1);
+    }
+
+    #[test]
     fn conversion_creates_only_a_purchase_request_draft() {
         let sku = sku(0, 10);
         let policy = policy(&sku, 20, 0, 1);
@@ -1342,6 +1397,15 @@ mod tests {
         let assessment = policy.assess(&sku, &snap).unwrap();
         let mut suggestion =
             PurchaseSuggestion::new(&policy, assessment, snap.clone(), at(1)).unwrap();
+        let suggestion_before = suggestion.clone();
+        assert!(PurchaseRequestDraft::from_suggestion(
+            &suggestion,
+            "PRQ-OLD".into(),
+            None,
+            None,
+            at(0),
+        )
+        .is_err());
         let draft = PurchaseRequestDraft::from_suggestion(
             &suggestion,
             "PRQ-1".into(),
@@ -1353,6 +1417,7 @@ mod tests {
         assert_eq!(draft.status, PurchaseRequestDraftStatus::Draft);
         assert_eq!(draft.quantity, Decimal::from(15));
         assert_eq!(draft.source_suggestion_id, suggestion.id);
+        assert_eq!(suggestion, suggestion_before);
         assert_eq!(
             draft.need_by_date,
             Some((at(1).date() + time::Duration::days(7)).to_string())

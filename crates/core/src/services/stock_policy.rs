@@ -8,6 +8,7 @@ use crate::domain::ids::{
     new_id, DocumentId, OrganizationId, PartnerId, SkuId, TenantId, UserId, WarehouseId,
 };
 use crate::domain::master::Sku;
+use crate::domain::partner::PartnerType;
 use crate::domain::stock_policy::{
     PurchaseRequestDraft, PurchaseSuggestion, PurchaseSuggestionStatus, StockAlert,
     StockAlertStatus, StockAssessment, StockPlanningInput, StockPolicy, StockRefreshDecision,
@@ -19,7 +20,7 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
-use time::OffsetDateTime;
+use time::{OffsetDateTime, UtcOffset};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RefreshStockPlanningCommand {
@@ -259,6 +260,7 @@ impl StockPlanningService {
     ) -> Result<StockRefreshResult, AppError> {
         let key = require_key(&command.idempotency_key, "库存规划刷新")?;
         let request_hash = hash_request(&("stock_planning.refresh", &command))?;
+        let as_of = normalize_timestamp(command.as_of);
         let mut tx = self.db.begin().await?;
         if let Some(json) = claim_replay(&mut tx, command.tenant_id, key, &request_hash).await? {
             return serde_json::from_str(&json)
@@ -293,7 +295,7 @@ impl StockPlanningService {
                 in_transit_transfer: Decimal::ZERO,
                 purchase_open: Decimal::ZERO,
             });
-        let snapshot = StockSnapshot::from_planning_input(&input, &sku, command.as_of)?;
+        let snapshot = StockSnapshot::from_planning_input(&input, &sku, as_of)?;
         let assessment = policy.assess(&sku, &snapshot)?;
 
         let mut alert = None;
@@ -360,7 +362,7 @@ impl StockPlanningService {
                 &policy,
                 assessment.clone(),
                 snapshot.clone(),
-                command.as_of,
+                as_of,
             )?;
             if should_write_suggestion {
                 if let Some(updated) = suggestion.as_ref() {
@@ -386,7 +388,7 @@ impl StockPlanningService {
             "warehouse_id": command.warehouse_id,
             "sku_id": command.sku_id,
             "policy_version": result.assessment.policy_version,
-            "as_of": command.as_of,
+            "as_of": as_of,
             "result": &result,
         });
         append_event(
@@ -397,7 +399,7 @@ impl StockPlanningService {
             "warehouse_stock_policy",
             command.sku_id,
             detail,
-            command.as_of,
+            as_of,
         )
         .await?;
         save_replay(&mut tx, command.tenant_id, key, &result).await?;
@@ -412,6 +414,7 @@ impl StockPlanningService {
     ) -> Result<StockAlert, AppError> {
         let key = require_key(&command.idempotency_key, "告警确认")?;
         let request_hash = hash_request(&("stock_alert.acknowledge", &command))?;
+        let acknowledged_at = normalize_timestamp(command.acknowledged_at);
         let mut tx = self.db.begin().await?;
         if let Some(json) = claim_replay(&mut tx, command.tenant_id, key, &request_hash).await? {
             return serde_json::from_str(&json)
@@ -443,7 +446,7 @@ impl StockPlanningService {
                 command.expected_episode_no,
                 command.expected_policy_version,
                 command.actor_user_id,
-                command.acknowledged_at,
+                acknowledged_at,
             )
             .map_err(AppError::Domain)?;
         if alert.inventory_snapshot != snapshot_before {
@@ -459,7 +462,7 @@ impl StockPlanningService {
             "actor_user_id": command.actor_user_id,
             "episode_no": alert.episode_no,
             "policy_version": alert.policy_version,
-            "acknowledged_at": command.acknowledged_at,
+            "acknowledged_at": acknowledged_at,
             "inventory_changed": false,
         });
         append_event(
@@ -470,7 +473,7 @@ impl StockPlanningService {
             "stock_alert_episode",
             alert.id,
             detail,
-            command.acknowledged_at,
+            acknowledged_at,
         )
         .await?;
         save_replay(&mut tx, command.tenant_id, key, &alert).await?;
@@ -485,6 +488,7 @@ impl StockPlanningService {
     ) -> Result<PurchaseRequestDraft, AppError> {
         let key = require_key(&command.idempotency_key, "采购建议转换")?;
         let request_hash = hash_request(&("purchase_suggestion.convert", &command))?;
+        let converted_at = normalize_timestamp(command.converted_at);
         let mut tx = self.db.begin().await?;
         if let Some(json) = claim_replay(&mut tx, command.tenant_id, key, &request_hash).await? {
             return serde_json::from_str(&json).map_err(|error| {
@@ -517,11 +521,7 @@ impl StockPlanningService {
                 .find_partner(command.tenant_id, supplier_id)
                 .await?
                 .ok_or_else(|| AppError::NotFound(format!("供应商 {supplier_id}")))?;
-            if supplier.partner_type != crate::domain::partner::PartnerType::Supplier {
-                return Err(AppError::Validation(
-                    "采购申请供应商必须是供应商伙伴".into(),
-                ));
-            }
+            validate_supplier_type(supplier.partner_type)?;
         }
         let document_no = tx
             .next_document_number(command.tenant_id, "purchase_request_draft", "PRQ")
@@ -531,13 +531,13 @@ impl StockPlanningService {
             document_no,
             command.supplier_id,
             command.note,
-            command.converted_at,
+            converted_at,
         )
         .map_err(AppError::Domain)?;
         tx.insert_purchase_request_draft(&draft).await?;
         let expected_version = suggestion.version;
         suggestion
-            .mark_converted(draft.id, command.converted_at)
+            .mark_converted(draft.id, converted_at)
             .map_err(AppError::Domain)?;
         tx.update_purchase_suggestion(&suggestion, expected_version)
             .await?;
@@ -557,7 +557,7 @@ impl StockPlanningService {
             "purchase_request_draft",
             draft.id,
             detail,
-            command.converted_at,
+            converted_at,
         )
         .await?;
         save_replay(&mut tx, command.tenant_id, key, &draft).await?;
@@ -573,6 +573,14 @@ fn refresh_suggestion(
     snapshot: StockSnapshot,
     as_of: OffsetDateTime,
 ) -> Result<Option<PurchaseSuggestion>, AppError> {
+    if current
+        .as_ref()
+        .is_some_and(|suggestion| as_of < suggestion.updated_at)
+    {
+        return Err(AppError::Conflict(
+            "库存快照时间不能早于当前采购建议更新时间".into(),
+        ));
+    }
     if assessment.suggested_qty.is_zero() {
         return match current {
             Some(mut suggestion) if suggestion.status == PurchaseSuggestionStatus::Open => {
@@ -657,6 +665,19 @@ impl HasStockDimensions for PurchaseSuggestion {
     fn sku_id(&self) -> SkuId {
         self.sku_id
     }
+}
+
+fn normalize_timestamp(value: OffsetDateTime) -> OffsetDateTime {
+    value.to_offset(UtcOffset::UTC)
+}
+
+fn validate_supplier_type(partner_type: PartnerType) -> Result<(), AppError> {
+    if !matches!(partner_type, PartnerType::Supplier | PartnerType::Both) {
+        return Err(AppError::Validation(
+            "采购申请供应商必须是供应商伙伴".into(),
+        ));
+    }
+    Ok(())
 }
 
 fn require_key<'a>(key: &'a str, operation: &str) -> Result<&'a str, AppError> {
@@ -777,11 +798,30 @@ mod tests {
     }
 
     #[test]
+    fn supplier_and_both_partner_types_are_valid_for_request_drafts() {
+        assert!(validate_supplier_type(PartnerType::Supplier).is_ok());
+        assert!(validate_supplier_type(PartnerType::Both).is_ok());
+        assert!(validate_supplier_type(PartnerType::Customer).is_err());
+    }
+
+    #[test]
+    fn write_timestamps_are_normalized_to_utc_without_changing_the_instant() {
+        let offset = UtcOffset::from_hms(8, 0, 0).unwrap();
+        let local = at(0).to_offset(offset);
+        let normalized = normalize_timestamp(local);
+        assert_eq!(normalized.offset(), UtcOffset::UTC);
+        assert_eq!(normalized.unix_timestamp(), local.unix_timestamp());
+        assert_eq!(normalized.nanosecond(), local.nanosecond());
+    }
+
+    #[test]
     fn refresh_updates_open_suggestion_and_dismisses_it_when_shortage_is_zero() {
-        let (_sku, policy, assessment, snapshot) = fixture();
+        let (_sku, mut policy, mut assessment, snapshot) = fixture();
         let created =
             PurchaseSuggestion::new(&policy, assessment.clone(), snapshot.clone(), at(0)).unwrap();
         let id = created.id;
+        policy.version = 2;
+        assessment.policy_version = 2;
         let refreshed = refresh_suggestion(
             Some(created),
             &policy,
@@ -793,6 +833,7 @@ mod tests {
         .unwrap();
         assert_eq!(refreshed.id, id);
         assert_eq!(refreshed.version, 2);
+        assert_eq!(refreshed.assessment.policy_version, 2);
         let mut no_shortage = assessment;
         no_shortage.raw = Decimal::ZERO;
         no_shortage.shortage = Decimal::ZERO;
@@ -810,6 +851,14 @@ mod tests {
             PurchaseSuggestion::new(&policy, assessment.clone(), snapshot.clone(), at(0)).unwrap();
         converted.mark_converted(new_id(), at(1)).unwrap();
         let old_id = converted.id;
+        assert!(refresh_suggestion(
+            Some(converted.clone()),
+            &policy,
+            assessment.clone(),
+            snapshot.clone(),
+            at(0),
+        )
+        .is_err());
         let next = refresh_suggestion(Some(converted), &policy, assessment, snapshot, at(2))
             .unwrap()
             .unwrap();

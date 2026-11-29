@@ -8,10 +8,14 @@
 
 mod invoice_postgres;
 mod invoice_sqlite;
+mod knowledge_postgres;
+mod knowledge_sqlite;
 mod object_store;
 mod postgres;
 mod sqlite;
 
+pub use knowledge_postgres::PostgresKnowledgeStore;
+pub use knowledge_sqlite::SqliteKnowledgeStore;
 pub use object_store::FileSystemAttachmentStore;
 pub use postgres::PostgresDatabase;
 pub use sqlite::SqliteDatabase;

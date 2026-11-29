@@ -1,4 +1,4 @@
-//! 商品附件面板：传统紧凑列表，所有文件读取、网络请求和写盘都在后台执行。
+//! 通用业务附件面板：传统紧凑列表，所有文件读取、网络请求和写盘都在后台执行。
 
 use crate::app::CablePilotApp;
 use crate::backend::{PendingWrite, UploadAttachmentInput};
@@ -21,6 +21,7 @@ enum PanelMessage {
 
 #[derive(Default)]
 pub struct AttachmentPanel {
+    source_type: Option<AttachmentSourceType>,
     source_id: Option<Uuid>,
     items: Vec<Attachment>,
     loading: bool,
@@ -36,8 +37,9 @@ impl AttachmentPanel {
         self.busy || self.pending_upload.has_request()
     }
 
-    fn reset_for(&mut self, source_id: Uuid) {
+    fn reset_for(&mut self, source_type: AttachmentSourceType, source_id: Uuid) {
         self.generation = self.generation.wrapping_add(1);
+        self.source_type = Some(source_type);
         self.source_id = Some(source_id);
         self.items.clear();
         self.loading = true;
@@ -47,17 +49,25 @@ impl AttachmentPanel {
         self.message = None;
     }
 
-    fn is_current(&self, source_id: Uuid, generation: u64) -> bool {
-        self.source_id == Some(source_id) && self.generation == generation
+    fn is_current(
+        &self,
+        source_type: AttachmentSourceType,
+        source_id: Uuid,
+        generation: u64,
+    ) -> bool {
+        self.source_type == Some(source_type)
+            && self.source_id == Some(source_id)
+            && self.generation == generation
     }
 
     fn finish_load(
         &mut self,
+        source_type: AttachmentSourceType,
         source_id: Uuid,
         generation: u64,
         result: Result<Vec<Attachment>, AppError>,
     ) {
-        if !self.is_current(source_id, generation) {
+        if !self.is_current(source_type, source_id, generation) {
             return;
         }
         self.loading = false;
@@ -75,11 +85,12 @@ impl AttachmentPanel {
 
     fn finish_upload(
         &mut self,
+        source_type: AttachmentSourceType,
         source_id: Uuid,
         generation: u64,
         result: Result<Attachment, AppError>,
     ) {
-        if !self.is_current(source_id, generation) {
+        if !self.is_current(source_type, source_id, generation) {
             return;
         }
         self.busy = false;
@@ -114,12 +125,13 @@ impl AttachmentPanel {
 
     fn finish_busy_error(
         &mut self,
+        source_type: AttachmentSourceType,
         source_id: Uuid,
         generation: u64,
         action: &str,
         error: AppError,
     ) {
-        if !self.is_current(source_id, generation) {
+        if !self.is_current(source_type, source_id, generation) {
             return;
         }
         self.busy = false;
@@ -127,12 +139,20 @@ impl AttachmentPanel {
     }
 }
 
-pub fn render(wb: &mut Workbench, source_id: Uuid, cx: &mut Context<CablePilotApp>) -> AnyElement {
-    let needs_initial_load = wb.sku_form.attachments.source_id != Some(source_id);
+pub fn render(
+    wb: &mut Workbench,
+    source_type: AttachmentSourceType,
+    source_id: Uuid,
+    cx: &mut Context<CablePilotApp>,
+) -> AnyElement {
+    let needs_initial_load = {
+        let panel = wb.attachment_panel_mut(source_type);
+        panel.source_type != Some(source_type) || panel.source_id != Some(source_id)
+    };
     let (generation, items, busy, loading, pending, message, verifications) = {
-        let panel = &mut wb.sku_form.attachments;
+        let panel = wb.attachment_panel_mut(source_type);
         if needs_initial_load {
-            panel.reset_for(source_id);
+            panel.reset_for(source_type, source_id);
         }
         (
             panel.generation,
@@ -145,7 +165,7 @@ pub fn render(wb: &mut Workbench, source_id: Uuid, cx: &mut Context<CablePilotAp
         )
     };
     if needs_initial_load {
-        start_load(wb, source_id, generation, cx);
+        start_load(wb, source_type, source_id, generation, cx);
     }
 
     let mut root = div()
@@ -158,77 +178,22 @@ pub fn render(wb: &mut Workbench, source_id: Uuid, cx: &mut Context<CablePilotAp
         .rounded_sm()
         .border_1()
         .border_color(color(theme::BORDER))
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap_2()
-                .child(section_title("附件"))
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(color(theme::TEXT_SECONDARY))
-                        .child(format!("{} 个 · 组织内可见 · 单个最大 25 MiB", items.len())),
-                )
-                .child(
-                    Button::new(format!("sku-attachments-refresh-{source_id}"))
-                        .label("刷新附件")
-                        .compact()
-                        .ghost()
-                        .disabled(busy)
-                        .on_click(cx.listener(move |app, _, _, cx| {
-                            let wb = app.workbench.as_mut().unwrap();
-                            let panel = &wb.sku_form.attachments;
-                            if panel.busy || !panel.is_current(source_id, generation) {
-                                return;
-                            }
-                            start_load(wb, source_id, generation, cx);
-                            cx.notify();
-                        })),
-                ),
-        );
-
-    root = root.child(
-        div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap_2()
-            .child(
-                Button::new(format!("sku-attachment-upload-{source_id}"))
-                    .label(if busy {
-                        "正在处理附件"
-                    } else if pending.is_some() {
-                        "重试原上传请求"
-                    } else {
-                        "选择文件上传"
-                    })
-                    .compact()
-                    .primary()
-                    .disabled(busy)
-                    .on_click(cx.listener(move |app, _, _, cx| {
-                        let wb = app.workbench.as_mut().unwrap();
-                        let panel = &wb.sku_form.attachments;
-                        if panel.busy || !panel.is_current(source_id, generation) {
-                            return;
-                        }
-                        if let Some(request) = panel.pending_upload.request() {
-                            start_upload(app, request, source_id, generation, cx);
-                        } else {
-                            choose_and_upload(app, source_id, generation, cx);
-                        }
-                    })),
-            )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(color(theme::TEXT_SECONDARY))
-                    .child(
-                        "支持 PDF、PNG、JPG、WebP、XLSX、CSV、TXT；文件类型和内容由服务端校验。",
-                    ),
-            ),
-    );
+        .child(render_header(
+            source_type,
+            source_id,
+            items.len(),
+            busy,
+            generation,
+            cx,
+        ))
+        .child(render_actions(
+            source_type,
+            source_id,
+            busy,
+            pending.is_some(),
+            generation,
+            cx,
+        ));
 
     if loading {
         root = root.child(
@@ -244,126 +209,247 @@ pub fn render(wb: &mut Workbench, source_id: Uuid, cx: &mut Context<CablePilotAp
                 .py_1()
                 .text_xs()
                 .text_color(color(theme::TEXT_SECONDARY))
-                .child("还没有附件。选择文件后可上传图纸、报表或其他商品资料。"),
+                .child("还没有附件。选择文件后可上传图纸、报表或其他业务资料。"),
         );
     }
 
     for attachment in items {
         let attachment_id = attachment.id;
-        let expected_hash = attachment.sha256.clone();
         let verification = verifications.get(&attachment_id).cloned();
-        let line = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap_2()
-            .py_1()
-            .border_b_1()
-            .border_color(color(theme::BORDER))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .child(attachment.original_name.clone())
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(color(theme::TEXT_SECONDARY))
-                            .child(format!(
-                                "{} · {} · SHA-256 {}",
-                                attachment.mime_type,
-                                readable_size(attachment.size_bytes),
-                                attachment.sha256
-                            )),
-                    ),
-            )
-            .child(
-                Button::new(format!("sku-attachment-download-{attachment_id}"))
-                    .label("下载另存")
-                    .compact()
-                    .ghost()
-                    .disabled(busy)
-                    .on_click(cx.listener(move |app, _, _, cx| {
-                        let wb = app.workbench.as_mut().unwrap();
-                        let panel = &wb.sku_form.attachments;
-                        if panel.busy || !panel.is_current(source_id, generation) {
-                            return;
-                        }
-                        start_download(app, attachment.clone(), source_id, generation, cx);
-                    })),
-            )
-            .child(
-                Button::new(format!("sku-attachment-verify-{attachment_id}"))
-                    .label("核验 SHA-256")
-                    .compact()
-                    .ghost()
-                    .disabled(busy)
-                    .on_click(cx.listener(move |app, _, _, cx| {
-                        let wb = app.workbench.as_mut().unwrap();
-                        let panel = &wb.sku_form.attachments;
-                        if panel.busy || !panel.is_current(source_id, generation) {
-                            return;
-                        }
-                        start_verification(
-                            app,
-                            attachment_id,
-                            expected_hash.clone(),
-                            source_id,
-                            generation,
-                            cx,
-                        );
-                    })),
-            );
-        root = root.child(line);
+        root = root.child(render_attachment_row(
+            attachment,
+            source_type,
+            source_id,
+            busy,
+            generation,
+            cx,
+        ));
         if let Some(result) = verification {
-            root = root.child(
-                div()
-                    .pl_2()
-                    .pb_1()
-                    .text_xs()
-                    .text_color(color(if result.matches {
-                        theme::TEXT_SECONDARY
-                    } else {
-                        theme::WARNING
-                    }))
-                    .child(if result.matches {
-                        format!("核验通过：{}", result.actual_sha256)
-                    } else {
-                        format!(
-                            "核验不匹配：期望 {}，实际 {}",
-                            result.expected_sha256, result.actual_sha256
-                        )
-                    }),
-            );
+            root = root.child(render_verification(result));
         }
     }
 
     if let Some(message) = message {
-        root = root.child(
-            div()
-                .pt_1()
-                .text_xs()
-                .text_color(color(match &message {
-                    PanelMessage::Info(_) => theme::TEXT_SECONDARY,
-                    PanelMessage::Error(_) => theme::WARNING,
-                }))
-                .child(match message {
-                    PanelMessage::Info(text) | PanelMessage::Error(text) => text,
-                }),
-        );
+        root = root.child(render_message(message));
     }
     root.into_any_element()
 }
 
+fn render_header(
+    source_type: AttachmentSourceType,
+    source_id: Uuid,
+    count: usize,
+    busy: bool,
+    generation: u64,
+    cx: &mut Context<CablePilotApp>,
+) -> Div {
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .child(section_title("附件"))
+        .child(
+            div()
+                .text_xs()
+                .text_color(color(theme::TEXT_SECONDARY))
+                .child(format!("{} 个 · 组织内可见 · 单个最大 25 MiB", count)),
+        )
+        .child(
+            Button::new(format!(
+                "attachment-refresh-{}-{source_id}",
+                source_type.as_code()
+            ))
+            .label("刷新附件")
+            .compact()
+            .ghost()
+            .disabled(busy)
+            .on_click(cx.listener(move |app, _, _, cx| {
+                let wb = app.workbench.as_mut().unwrap();
+                let panel = wb.attachment_panel_mut(source_type);
+                if panel.busy || !panel.is_current(source_type, source_id, generation) {
+                    return;
+                }
+                start_load(wb, source_type, source_id, generation, cx);
+                cx.notify();
+            })),
+        )
+}
+
+fn render_actions(
+    source_type: AttachmentSourceType,
+    source_id: Uuid,
+    busy: bool,
+    has_pending: bool,
+    generation: u64,
+    cx: &mut Context<CablePilotApp>,
+) -> Div {
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .child(
+            Button::new(format!(
+                "attachment-upload-{}-{source_id}",
+                source_type.as_code()
+            ))
+            .label(if busy {
+                "正在处理附件"
+            } else if has_pending {
+                "重试原上传请求"
+            } else {
+                "选择文件上传"
+            })
+            .compact()
+            .primary()
+            .disabled(busy)
+            .on_click(cx.listener(move |app, _, _, cx| {
+                let wb = app.workbench.as_mut().unwrap();
+                let panel = wb.attachment_panel_mut(source_type);
+                if panel.busy || !panel.is_current(source_type, source_id, generation) {
+                    return;
+                }
+                if let Some(request) = panel.pending_upload.request() {
+                    start_upload(app, request, source_type, source_id, generation, cx);
+                } else {
+                    choose_and_upload(app, source_type, source_id, generation, cx);
+                }
+            })),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(color(theme::TEXT_SECONDARY))
+                .child("支持 PDF、PNG、JPG、WebP、XLSX、CSV、TXT；文件类型和内容由服务端校验。"),
+        )
+}
+
+fn render_attachment_row(
+    attachment: Attachment,
+    source_type: AttachmentSourceType,
+    source_id: Uuid,
+    busy: bool,
+    generation: u64,
+    cx: &mut Context<CablePilotApp>,
+) -> Div {
+    let attachment_id = attachment.id;
+    let expected_hash = attachment.sha256.clone();
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .py_1()
+        .border_b_1()
+        .border_color(color(theme::BORDER))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .child(attachment.original_name.clone())
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(color(theme::TEXT_SECONDARY))
+                        .child(format!(
+                            "{} · {} · SHA-256 {}",
+                            attachment.mime_type,
+                            readable_size(attachment.size_bytes),
+                            attachment.sha256
+                        )),
+                ),
+        )
+        .child(
+            Button::new(format!("attachment-download-{attachment_id}"))
+                .label("下载另存")
+                .compact()
+                .ghost()
+                .disabled(busy)
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    let wb = app.workbench.as_mut().unwrap();
+                    let panel = wb.attachment_panel_mut(source_type);
+                    if panel.busy || !panel.is_current(source_type, source_id, generation) {
+                        return;
+                    }
+                    start_download(
+                        app,
+                        attachment.clone(),
+                        source_type,
+                        source_id,
+                        generation,
+                        cx,
+                    );
+                })),
+        )
+        .child(
+            Button::new(format!("attachment-verify-{attachment_id}"))
+                .label("核验 SHA-256")
+                .compact()
+                .ghost()
+                .disabled(busy)
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    let wb = app.workbench.as_mut().unwrap();
+                    let panel = wb.attachment_panel_mut(source_type);
+                    if panel.busy || !panel.is_current(source_type, source_id, generation) {
+                        return;
+                    }
+                    start_verification(
+                        app,
+                        attachment_id,
+                        expected_hash.clone(),
+                        source_type,
+                        source_id,
+                        generation,
+                        cx,
+                    );
+                })),
+        )
+}
+
+fn render_verification(result: AttachmentHashVerification) -> Div {
+    div()
+        .pl_2()
+        .pb_1()
+        .text_xs()
+        .text_color(color(if result.matches {
+            theme::TEXT_SECONDARY
+        } else {
+            theme::WARNING
+        }))
+        .child(if result.matches {
+            format!("核验通过：{}", result.actual_sha256)
+        } else {
+            format!(
+                "核验不匹配：期望 {}，实际 {}",
+                result.expected_sha256, result.actual_sha256
+            )
+        })
+}
+
+fn render_message(message: PanelMessage) -> Div {
+    div()
+        .pt_1()
+        .text_xs()
+        .text_color(color(match &message {
+            PanelMessage::Info(_) => theme::TEXT_SECONDARY,
+            PanelMessage::Error(_) => theme::WARNING,
+        }))
+        .child(match message {
+            PanelMessage::Info(text) | PanelMessage::Error(text) => text,
+        })
+}
+
 fn start_load(
     wb: &mut Workbench,
+    source_type: AttachmentSourceType,
     source_id: Uuid,
     generation: u64,
     cx: &mut Context<CablePilotApp>,
 ) {
-    let panel = &mut wb.sku_form.attachments;
+    let panel = wb.attachment_panel_mut(source_type);
     panel.loading = true;
     panel.busy = true;
     panel.message = None;
@@ -371,18 +457,20 @@ fn start_load(
     let runtime = wb.runtime.clone();
     cx.spawn(async move |view, cx| {
         let result = cx
-            .background_spawn(runtime.spawn(async move {
-                backend
-                    .list_attachments(AttachmentSourceType::ProductSku, source_id)
-                    .await
-            }))
+            .background_spawn(
+                runtime
+                    .spawn(async move { backend.list_attachments(source_type, source_id).await }),
+            )
             .await
             .unwrap_or_else(|error| Err(AppError::Storage(format!("附件任务异常：{error}"))));
         let _ = view.update(cx, |app, cx| {
             if let Some(wb) = app.workbench.as_mut() {
-                wb.sku_form
-                    .attachments
-                    .finish_load(source_id, generation, result);
+                wb.attachment_panel_mut(source_type).finish_load(
+                    source_type,
+                    source_id,
+                    generation,
+                    result,
+                );
             }
             cx.notify();
             true
@@ -393,19 +481,20 @@ fn start_load(
 
 fn choose_and_upload(
     app: &mut CablePilotApp,
+    source_type: AttachmentSourceType,
     source_id: Uuid,
     generation: u64,
     cx: &mut Context<CablePilotApp>,
 ) {
     let wb = app.workbench.as_mut().unwrap();
-    wb.sku_form.attachments.busy = true;
-    wb.sku_form.attachments.message = None;
+    wb.attachment_panel_mut(source_type).busy = true;
+    wb.attachment_panel_mut(source_type).message = None;
     let backend = wb.backend.clone();
     let runtime = wb.runtime.clone();
     cx.notify();
     cx.spawn(async move |view, cx| {
         let picked = rfd::AsyncFileDialog::new()
-            .set_title("选择要上传到当前商品的附件")
+            .set_title("选择要上传到当前业务的附件")
             .add_filter(
                 "支持的附件",
                 &["pdf", "png", "jpg", "jpeg", "webp", "xlsx", "csv", "txt"],
@@ -416,8 +505,8 @@ fn choose_and_upload(
         let Some(picked) = picked else {
             let _ = view.update(cx, |app, cx| {
                 if let Some(wb) = app.workbench.as_mut() {
-                    let panel = &mut wb.sku_form.attachments;
-                    if panel.is_current(source_id, generation) {
+                    let panel = wb.attachment_panel_mut(source_type);
+                    if panel.is_current(source_type, source_id, generation) {
                         panel.busy = false;
                     }
                 }
@@ -432,7 +521,8 @@ fn choose_and_upload(
             None => {
                 let _ = view.update(cx, |app, cx| {
                     if let Some(wb) = app.workbench.as_mut() {
-                        wb.sku_form.attachments.finish_busy_error(
+                        wb.attachment_panel_mut(source_type).finish_busy_error(
+                            source_type,
                             source_id,
                             generation,
                             "读取附件",
@@ -458,7 +548,8 @@ fn choose_and_upload(
             Err(error) => {
                 let _ = view.update(cx, |app, cx| {
                     if let Some(wb) = app.workbench.as_mut() {
-                        wb.sku_form.attachments.finish_busy_error(
+                        wb.attachment_panel_mut(source_type).finish_busy_error(
+                            source_type,
                             source_id,
                             generation,
                             "读取附件",
@@ -488,7 +579,8 @@ fn choose_and_upload(
                 });
                 let _ = view.update(cx, |app, cx| {
                     if let Some(wb) = app.workbench.as_mut() {
-                        wb.sku_form.attachments.finish_busy_error(
+                        wb.attachment_panel_mut(source_type).finish_busy_error(
+                            source_type,
                             source_id,
                             generation,
                             "附件校验",
@@ -502,7 +594,7 @@ fn choose_and_upload(
             }
         };
         let request = UploadAttachmentInput {
-            source_type: AttachmentSourceType::ProductSku,
+            source_type,
             source_id,
             original_name,
             declared_mime: declared_mime.to_string(),
@@ -512,8 +604,8 @@ fn choose_and_upload(
         };
         let prepared = view.update(cx, |app, cx| {
             let wb = app.workbench.as_mut().unwrap();
-            let panel = &mut wb.sku_form.attachments;
-            let prepared = if panel.is_current(source_id, generation) {
+            let panel = wb.attachment_panel_mut(source_type);
+            let prepared = if panel.is_current(source_type, source_id, generation) {
                 Some(panel.pending_upload.prepare(request))
             } else {
                 None
@@ -532,9 +624,12 @@ fn choose_and_upload(
             .unwrap_or_else(|error| Err(AppError::Storage(format!("附件上传任务异常：{error}"))));
         let _ = view.update(cx, |app, cx| {
             if let Some(wb) = app.workbench.as_mut() {
-                wb.sku_form
-                    .attachments
-                    .finish_upload(source_id, generation, result);
+                wb.attachment_panel_mut(source_type).finish_upload(
+                    source_type,
+                    source_id,
+                    generation,
+                    result,
+                );
             }
             cx.notify();
             true
@@ -546,13 +641,14 @@ fn choose_and_upload(
 fn start_upload(
     app: &mut CablePilotApp,
     request: UploadAttachmentInput,
+    source_type: AttachmentSourceType,
     source_id: Uuid,
     generation: u64,
     cx: &mut Context<CablePilotApp>,
 ) {
     let wb = app.workbench.as_mut().unwrap();
-    wb.sku_form.attachments.busy = true;
-    wb.sku_form.attachments.message = None;
+    wb.attachment_panel_mut(source_type).busy = true;
+    wb.attachment_panel_mut(source_type).message = None;
     let backend = wb.backend.clone();
     let runtime = wb.runtime.clone();
     cx.notify();
@@ -565,9 +661,12 @@ fn start_upload(
             .unwrap_or_else(|error| Err(AppError::Storage(format!("附件上传任务异常：{error}"))));
         let _ = view.update(cx, |app, cx| {
             if let Some(wb) = app.workbench.as_mut() {
-                wb.sku_form
-                    .attachments
-                    .finish_upload(source_id, generation, result);
+                wb.attachment_panel_mut(source_type).finish_upload(
+                    source_type,
+                    source_id,
+                    generation,
+                    result,
+                );
             }
             cx.notify();
             true
@@ -579,13 +678,14 @@ fn start_upload(
 fn start_download(
     app: &mut CablePilotApp,
     attachment: Attachment,
+    source_type: AttachmentSourceType,
     source_id: Uuid,
     generation: u64,
     cx: &mut Context<CablePilotApp>,
 ) {
     let wb = app.workbench.as_mut().unwrap();
-    wb.sku_form.attachments.busy = true;
-    wb.sku_form.attachments.message = None;
+    wb.attachment_panel_mut(source_type).busy = true;
+    wb.attachment_panel_mut(source_type).message = None;
     let backend = wb.backend.clone();
     let runtime = wb.runtime.clone();
     let attachment_id = attachment.id;
@@ -602,7 +702,8 @@ fn start_download(
             Err(error) => {
                 let _ = view.update(cx, |app, cx| {
                     if let Some(wb) = app.workbench.as_mut() {
-                        wb.sku_form.attachments.finish_busy_error(
+                        wb.attachment_panel_mut(source_type).finish_busy_error(
+                            source_type,
                             source_id,
                             generation,
                             "附件下载",
@@ -630,8 +731,8 @@ fn start_download(
         let Some(target) = target else {
             let _ = view.update(cx, |app, cx| {
                 if let Some(wb) = app.workbench.as_mut() {
-                    let panel = &mut wb.sku_form.attachments;
-                    if panel.is_current(source_id, generation) {
+                    let panel = wb.attachment_panel_mut(source_type);
+                    if panel.is_current(source_type, source_id, generation) {
                         panel.busy = false;
                         panel.message = Some(PanelMessage::Info("已取消附件另存".into()));
                     }
@@ -653,8 +754,8 @@ fn start_download(
             .unwrap_or_else(|error| Err(AppError::Storage(format!("附件写入任务异常：{error}"))));
         let _ = view.update(cx, |app, cx| {
             if let Some(wb) = app.workbench.as_mut() {
-                let panel = &mut wb.sku_form.attachments;
-                if panel.is_current(source_id, generation) {
+                let panel = wb.attachment_panel_mut(source_type);
+                if panel.is_current(source_type, source_id, generation) {
                     panel.busy = false;
                     panel.message = Some(match write {
                         Ok(()) => PanelMessage::Info(format!("附件已另存：{file_name}")),
@@ -674,13 +775,14 @@ fn start_verification(
     app: &mut CablePilotApp,
     attachment_id: Uuid,
     expected_hash: String,
+    source_type: AttachmentSourceType,
     source_id: Uuid,
     generation: u64,
     cx: &mut Context<CablePilotApp>,
 ) {
     let wb = app.workbench.as_mut().unwrap();
-    wb.sku_form.attachments.busy = true;
-    wb.sku_form.attachments.message = None;
+    wb.attachment_panel_mut(source_type).busy = true;
+    wb.attachment_panel_mut(source_type).message = None;
     let backend = wb.backend.clone();
     let runtime = wb.runtime.clone();
     cx.notify();
@@ -696,8 +798,8 @@ fn start_verification(
             .unwrap_or_else(|error| Err(AppError::Storage(format!("附件核验任务异常：{error}"))));
         let _ = view.update(cx, |app, cx| {
             if let Some(wb) = app.workbench.as_mut() {
-                let panel = &mut wb.sku_form.attachments;
-                if panel.is_current(source_id, generation) {
+                let panel = wb.attachment_panel_mut(source_type);
+                if panel.is_current(source_type, source_id, generation) {
                     panel.busy = false;
                     match result {
                         Ok(verification) => {
@@ -745,5 +847,149 @@ fn readable_size(bytes: u64) -> String {
         format!("{:.1} KiB", bytes as f64 / 1024.)
     } else {
         format!("{:.1} MiB", bytes as f64 / (1024. * 1024.))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AttachmentPanel, PanelMessage};
+    use crate::backend::UploadAttachmentInput;
+    use cablepilot_core::domain::attachment::{
+        Attachment, AttachmentSourceType, AttachmentVisibility,
+    };
+    use cablepilot_core::AppError;
+    use time::macros::datetime;
+    use uuid::Uuid;
+
+    fn request(source_type: AttachmentSourceType, source_id: Uuid) -> UploadAttachmentInput {
+        UploadAttachmentInput {
+            source_type,
+            source_id,
+            original_name: "order.pdf".into(),
+            declared_mime: "application/pdf".into(),
+            visibility: AttachmentVisibility::Organization,
+            idempotency_key: String::new(),
+            content: b"%PDF-1.7\nunknown-result".to_vec(),
+        }
+    }
+
+    fn attachment(source_type: AttachmentSourceType, source_id: Uuid) -> Attachment {
+        serde_json::from_value(serde_json::json!({
+            "id": Uuid::new_v4(),
+            "tenant_id": Uuid::new_v4(),
+            "organization_id": Uuid::new_v4(),
+            "source_type": source_type,
+            "source_id": source_id,
+            "original_name": "order.pdf",
+            "object_key": format!("objects/{}", Uuid::new_v4().simple()),
+            "sha256": "0".repeat(64),
+            "size_bytes": 20,
+            "mime_type": "application/pdf",
+            "acl": {"visibility": "organization", "read_permission": source_type.read_permission()},
+            "created_by": Uuid::new_v4(),
+            "created_at": datetime!(2026-01-01 00:00:00 UTC),
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn unknown_upload_keeps_exact_request_for_idempotent_retry() {
+        let source_type = AttachmentSourceType::SalesOrder;
+        let source_id = Uuid::new_v4();
+        let mut panel = AttachmentPanel::default();
+        panel.reset_for(source_type, source_id);
+        let generation = panel.generation;
+        let prepared = panel
+            .pending_upload
+            .prepare(request(source_type, source_id));
+        let pending = panel.pending_upload.request().unwrap();
+
+        panel.finish_upload(
+            source_type,
+            source_id,
+            generation,
+            Err(AppError::Storage("response lost".into())),
+        );
+
+        assert!(!panel.busy);
+        assert_eq!(panel.pending_upload.request(), Some(pending));
+        let retried = panel
+            .pending_upload
+            .prepare(request(source_type, source_id));
+        assert_eq!(prepared.idempotency_key, retried.idempotency_key);
+        assert_eq!(prepared.content, retried.content);
+        assert!(matches!(panel.message, Some(PanelMessage::Error(_))));
+
+        panel.finish_upload(
+            source_type,
+            source_id,
+            generation,
+            Ok(attachment(source_type, source_id)),
+        );
+        assert!(!panel.pending_upload.has_request());
+        assert_eq!(panel.items.len(), 1);
+    }
+
+    #[test]
+    fn definite_upload_error_and_source_switch_clear_unknown_request() {
+        let source_id = Uuid::new_v4();
+        let mut panel = AttachmentPanel::default();
+        panel.reset_for(AttachmentSourceType::PurchaseOrder, source_id);
+        let generation = panel.generation;
+        panel
+            .pending_upload
+            .prepare(request(AttachmentSourceType::PurchaseOrder, source_id));
+        panel.finish_upload(
+            AttachmentSourceType::PurchaseOrder,
+            source_id,
+            generation,
+            Err(AppError::Forbidden("denied".into())),
+        );
+        assert!(!panel.pending_upload.has_request());
+
+        panel
+            .pending_upload
+            .prepare(request(AttachmentSourceType::PurchaseOrder, source_id));
+        panel.reset_for(AttachmentSourceType::SalesOrder, source_id);
+        assert!(!panel.pending_upload.has_request());
+        assert!(panel.items.is_empty());
+    }
+
+    #[test]
+    fn stale_completion_cannot_overwrite_another_source_with_the_same_id() {
+        let source_id = Uuid::new_v4();
+        let mut panel = AttachmentPanel::default();
+        panel.reset_for(AttachmentSourceType::SalesOrder, source_id);
+        let stale_generation = panel.generation;
+        panel.reset_for(AttachmentSourceType::PurchaseOrder, source_id);
+        let current = panel.generation;
+
+        panel.finish_load(
+            AttachmentSourceType::SalesOrder,
+            source_id,
+            stale_generation,
+            Ok(vec![attachment(
+                AttachmentSourceType::SalesOrder,
+                source_id,
+            )]),
+        );
+        assert!(panel.items.is_empty());
+        assert!(panel.loading && panel.busy);
+
+        panel.finish_load(
+            AttachmentSourceType::PurchaseOrder,
+            source_id,
+            current,
+            Ok(vec![attachment(
+                AttachmentSourceType::PurchaseOrder,
+                source_id,
+            )]),
+        );
+        assert_eq!(panel.items.len(), 1);
+        assert_eq!(
+            panel.items[0].source_type,
+            AttachmentSourceType::PurchaseOrder
+        );
+        assert!(!panel.loading && !panel.busy);
     }
 }

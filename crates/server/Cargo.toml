@@ -10,6 +10,7 @@ publish.workspace = true
 [dependencies]
 anyhow.workspace = true
 axum.workspace = true
+async-trait.workspace = true
 clap.workspace = true
 cablepilot-core.workspace = true
 cablepilot-storage.workspace = true

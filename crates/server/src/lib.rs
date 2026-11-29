@@ -2,6 +2,7 @@
 //!
 //! 二进制入口见 `main.rs`（clap 子命令：init / serve）。
 
+pub mod ai_runtime;
 pub mod auth;
 pub mod error;
 pub mod migration;

@@ -666,12 +666,14 @@ impl PostgresTransaction {
             return Err(AppError::Conflict("采购建议更新版本必须推进 1".into()));
         }
         let result = sqlx::query(
-            "UPDATE purchase_suggestions SET assessment_json = $1, inventory_snapshot_json = $2, \
-             status = $3, draft_id = $4, updated_at = $5, version = version + 1 \
-             WHERE tenant_id = $6 AND organization_id = $7 AND warehouse_id = $8 AND sku_id = $9 \
-             AND id = $10 AND version = $11",
+            "UPDATE purchase_suggestions SET assessment_json = $1, policy_version = $2, \
+             inventory_snapshot_json = $3, status = $4, draft_id = $5, updated_at = $6, \
+             version = version + 1 \
+             WHERE tenant_id = $7 AND organization_id = $8 AND warehouse_id = $9 AND sku_id = $10 \
+             AND id = $11 AND version = $12",
         )
         .bind(encode_assessment(&suggestion.assessment)?)
+        .bind(suggestion.assessment.policy_version)
         .bind(encode_snapshot(&suggestion.inventory_snapshot)?)
         .bind(suggestion.status.as_code())
         .bind(suggestion.draft_id)

@@ -91,6 +91,7 @@ fn page(pages: &mut [LayoutPage]) -> &mut LayoutPage {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DocumentKind {
+    SalesQuote,
     SalesOrder,
     PurchaseOrder,
     GoodsReceipt,
@@ -98,12 +99,14 @@ enum DocumentKind {
     TransferOrder,
     StockCount,
     PartnerStatement,
+    QualityInspection,
     Reel,
 }
 
 impl DocumentKind {
     fn parse(value: &str) -> Option<Self> {
         match value {
+            "sales_quote" => Some(Self::SalesQuote),
             "sales_order" => Some(Self::SalesOrder),
             "purchase_order" => Some(Self::PurchaseOrder),
             "goods_receipt" => Some(Self::GoodsReceipt),
@@ -111,6 +114,7 @@ impl DocumentKind {
             "transfer_order" => Some(Self::TransferOrder),
             "stock_count" => Some(Self::StockCount),
             "partner_statement" => Some(Self::PartnerStatement),
+            "quality_inspection" => Some(Self::QualityInspection),
             "reel" => Some(Self::Reel),
             _ => None,
         }
@@ -118,6 +122,7 @@ impl DocumentKind {
 
     fn name(self) -> &'static str {
         match self {
+            Self::SalesQuote => "销售报价",
             Self::SalesOrder => "销售订单",
             Self::PurchaseOrder => "采购订单",
             Self::GoodsReceipt => "收货单",
@@ -125,6 +130,7 @@ impl DocumentKind {
             Self::TransferOrder => "调拨单",
             Self::StockCount => "盘点工作表",
             Self::PartnerStatement => "往来对账单",
+            Self::QualityInspection => "质量检验单",
             Self::Reel => "缆盘标签",
         }
     }
@@ -135,6 +141,7 @@ impl DocumentKind {
 
     fn template_id(self) -> uuid::Uuid {
         uuid::Uuid::from_u128(match self {
+            Self::SalesQuote => 0x8ac4e62f_7b19_4d86_a30d_f64b39d7c521,
             Self::SalesOrder => 0x7d8511b4_d9a2_4b32_9d44_3fd7272db610,
             Self::PurchaseOrder => 0xb0be1d1c_9a6f_4c86_8d42_b732d54c8c21,
             Self::GoodsReceipt => 0x18b4d7ca_4658_4f6a_9db1_14dcad781201,
@@ -143,6 +150,7 @@ impl DocumentKind {
             Self::Reel => 0xc761a935_04d8_4b6f_8a9e_0fe343a51104,
             Self::StockCount => 0x2af8_b465_03c1_47de_a75d_81c2_c7bb_9105,
             Self::PartnerStatement => 0xe5a9134d_78d2_4c68_b6f0_12b8547ea906,
+            Self::QualityInspection => 0xf27b8c15_90a6_4f2d_b1a7_5e42c3d986ab,
         })
     }
 }
@@ -500,6 +508,43 @@ fn columns_for(
         blank: true,
     };
     let mut columns = match kind {
+        DocumentKind::SalesQuote if compact => vec![
+            c("行", None, 6.),
+            c("编码", Some("sku_code"), 16.),
+            c("名称/规格", None, width - 74.),
+            c("报价数量", Some("quoted_qty"), 18.),
+            c("单价", Some("unit_price"), 16.),
+            c("金额", None, 18.),
+        ],
+        DocumentKind::SalesQuote => vec![
+            c("行", None, 7.),
+            c("编码", Some("sku_code"), 24.),
+            c("名称", Some("name"), width - 101.),
+            c("单位", Some("unit"), 12.),
+            c("报价数量", Some("quoted_qty"), 20.),
+            c("单价", Some("unit_price"), 18.),
+            c("金额", None, 20.),
+        ],
+        DocumentKind::QualityInspection if compact => vec![
+            c("编码", Some("sku_code"), 16.),
+            c("名称/规格", None, width - 90.),
+            c("盘号/批次", None, 24.),
+            c("剩余长度", Some("remaining_length"), 18.),
+            c("预留长度", Some("reserved_length"), 18.),
+            c("质量", Some("quality_status"), 14.),
+        ],
+        DocumentKind::QualityInspection => vec![
+            c("行", None, 7.),
+            c("编码", Some("sku_code"), 24.),
+            c("名称", Some("name"), width - 154.),
+            c("单位", Some("unit"), 12.),
+            c("盘号", Some("reel_code"), 18.),
+            c("批次", Some("lot_code"), 18.),
+            c("原长度", Some("original_length"), 20.),
+            c("剩余长度", Some("remaining_length"), 20.),
+            c("预留长度", Some("reserved_length"), 20.),
+            c("质量", Some("quality_status"), 15.),
+        ],
         DocumentKind::GoodsReceipt if compact => vec![
             c("行", None, 6.),
             c("编码", Some("sku_code"), 18.),
@@ -712,6 +757,20 @@ fn columns_for(
             (name.width - added).max(12.)
         };
     }
+    if kind == DocumentKind::SalesQuote && !money {
+        columns.retain(|column| !matches!(column.label, "单价" | "金额"));
+        let other_width: f32 = columns
+            .iter()
+            .filter(|column| column.label != "名称" && column.label != "名称/规格")
+            .map(|column| column.width)
+            .sum();
+        if let Some(name) = columns
+            .iter_mut()
+            .find(|column| column.label == "名称" || column.label == "名称/规格")
+        {
+            name.width = width - other_width;
+        }
+    }
     if kind == DocumentKind::PartnerStatement && !money {
         columns.retain(|column| {
             !matches!(
@@ -799,6 +858,30 @@ fn validate_extended_lines(
             optional_text(line, field, &context)?;
         }
         match kind {
+            DocumentKind::SalesQuote => {
+                require_decimal(line, "quoted_qty", &context)?;
+                let price_fields = ["unit_price", "amount"];
+                let present = price_fields
+                    .iter()
+                    .filter(|field| line.get(**field).is_some_and(|value| !value.is_null()))
+                    .count();
+                if present != 0 && present != price_fields.len() {
+                    return Err(validation(
+                        &context,
+                        "unit_price/amount",
+                        "必须同时提供或同时脱敏",
+                    ));
+                }
+                for field in price_fields {
+                    optional_decimal(line, field, &context)?;
+                }
+            }
+            DocumentKind::QualityInspection => {
+                for field in ["original_length", "remaining_length", "reserved_length"] {
+                    require_decimal(line, field, &context)?;
+                }
+                optional_text(line, "status", &context)?;
+            }
             DocumentKind::GoodsReceipt => {
                 if !["received_length", "received_qty"]
                     .iter()
@@ -1097,9 +1180,59 @@ fn render_extended_snapshot(
         "name",
         "company",
     )?;
-    let header = validate_header(require_object(dto, "document", kind.name())?, "document")?;
+    let document = require_object(dto, "document", kind.name())?;
+    let header = validate_header(document, "document")?;
     let mut metadata = Vec::new();
     match kind {
+        DocumentKind::SalesQuote => {
+            metadata.extend(validate_partner(dto, "customer", "客户", kind.name())?);
+            let (name, code) = validate_warehouse(dto, "warehouse", kind.name())?;
+            metadata.push((
+                "仓库".into(),
+                match code {
+                    Some(code) => format!("{name} / {code}"),
+                    None => name,
+                },
+            ));
+            if let Some(valid_until) = optional_text(document, "valid_until", "document")? {
+                require_date(document, "valid_until", "document")?;
+                metadata.push(("有效期至".into(), valid_until));
+            }
+        }
+        DocumentKind::QualityInspection => {
+            let (name, code) = validate_warehouse(dto, "warehouse", kind.name())?;
+            metadata.push((
+                "仓库".into(),
+                match code {
+                    Some(code) => format!("{name} / {code}"),
+                    None => name,
+                },
+            ));
+            let reel = require_object(dto, "reel", kind.name())?;
+            metadata.push(("盘号".into(), required_text(reel, "reel_code", "reel")?));
+            if let Some(lot) = optional_text(reel, "lot_code", "reel")? {
+                metadata.push(("批次".into(), lot));
+            }
+            let inspection = require_object(dto, "inspection", kind.name())?;
+            metadata.push((
+                "提交人".into(),
+                required_text(inspection, "submitted_by", "inspection")?,
+            ));
+            metadata.push((
+                "提交时间".into(),
+                required_text(inspection, "submitted_at", "inspection")?,
+            ));
+            for (field, label) in [
+                ("approved_by", "审批人"),
+                ("decided_at", "审批时间"),
+                ("decision_reason", "审批原因"),
+                ("scrap_disposition", "实物处置"),
+            ] {
+                if let Some(value) = optional_text(inspection, field, "inspection")? {
+                    metadata.push((label.into(), value));
+                }
+            }
+        }
         DocumentKind::GoodsReceipt => {
             metadata.extend(validate_partner(dto, "supplier", "供应商", kind.name())?);
             let (name, code) = validate_warehouse(dto, "warehouse", kind.name())?;
@@ -1165,6 +1298,7 @@ fn render_extended_snapshot(
     }
     let money = lines.iter().any(|line| {
         let fields: &[&str] = match kind {
+            DocumentKind::SalesQuote => &["unit_price", "amount", "line_amount"],
             DocumentKind::GoodsReceipt => &["unit_cost", "cost_value", "line_amount"],
             DocumentKind::SalesDelivery => &["unit_price", "amount", "line_amount"],
             DocumentKind::PartnerStatement => &["amount", "settled_amount", "outstanding"],
@@ -1548,6 +1682,16 @@ fn render_extended_snapshot(
         y = geometry.top;
     }
     let signatures: &[&str] = match kind {
+        DocumentKind::SalesQuote => &[
+            "制单：________________",
+            "复核：________________",
+            "客户确认：____________",
+        ],
+        DocumentKind::QualityInspection => &[
+            "检验：________________",
+            "审批：________________",
+            "日期：________________",
+        ],
         DocumentKind::GoodsReceipt => &[
             "制单：________________",
             "复核：________________",

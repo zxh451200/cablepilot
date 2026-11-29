@@ -4,6 +4,7 @@
 //! 写操作都在 `Transaction` 里完成，`commit` 之前任何一步出错都会整体回滚（Drop 时回滚）。
 
 use crate::domain::attachment::{Attachment, AttachmentSourceType};
+use crate::domain::background::{BackgroundJob, BackgroundJobLease, BackgroundJobStatus};
 use crate::domain::finance::{FinancePayment, PaymentAllocation};
 use crate::domain::fulfillment::{
     FulfillmentDeliveryLine, FulfillmentPlan, FulfillmentPlanLine, PickScanEvent, PickingTask,
@@ -13,6 +14,7 @@ use crate::domain::identity::{AuthContext, Role, UserAccount};
 use crate::domain::ids::{
     DocumentId, OrganizationId, PartnerId, ReelId, RoleId, TenantId, UserId, WarehouseId,
 };
+use crate::domain::import::{ImportJob, ImportRow, ImportStatus, ImportTarget};
 use crate::domain::inventory::{
     BalanceKey, InventoryBalance, LedgerEntry, TransferOrder, TransferOrderLine,
 };
@@ -24,6 +26,8 @@ use crate::domain::location::{
     ReelLocationMove, WarehouseLocation, WarehouseLocationId, WarehouseRack,
 };
 use crate::domain::master::{Company, Sku, Warehouse};
+use crate::domain::opening_stock::{OpeningStockBatch, OpeningStockLine};
+use crate::domain::outbox::{OutboxLease, OutboxMetadata, OutboxStats};
 use crate::domain::partner::{BusinessPartner, PartnerContact, PartnerType};
 use crate::domain::print::{PrintJob, PrintSourceType};
 use crate::domain::purchase::{
@@ -51,6 +55,7 @@ use crate::AppError;
 use async_trait::async_trait;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -241,6 +246,10 @@ pub trait Database: Send + Sync + InvoiceDatabase {
     /// `*_for_update` 契约使用 SELECT ... FOR UPDATE，并按单据→盘号→余额→成本层加锁。
     async fn begin(&self) -> Result<Box<dyn Transaction>, AppError>;
 
+    fn knowledge_store(&self) -> Option<Arc<dyn crate::services::knowledge::KnowledgeStore>> {
+        None
+    }
+
     async fn find_company(&self) -> Result<Option<Company>, AppError>;
     async fn list_warehouses(&self, tenant_id: TenantId) -> Result<Vec<Warehouse>, AppError>;
     async fn list_skus(&self, tenant_id: TenantId) -> Result<Vec<Sku>, AppError>;
@@ -315,6 +324,53 @@ pub trait Database: Send + Sync + InvoiceDatabase {
         Err(AppError::Storage("当前存储未实现采购申请草稿查询".into()))
     }
     async fn list_reels(&self, tenant_id: TenantId) -> Result<Vec<CableReel>, AppError>;
+    async fn get_import_job(
+        &self,
+        tenant_id: TenantId,
+        organization_id: OrganizationId,
+        import_job_id: DocumentId,
+    ) -> Result<Option<ImportJob>, AppError>;
+    async fn list_import_jobs(
+        &self,
+        tenant_id: TenantId,
+        organization_id: OrganizationId,
+        status: Option<ImportStatus>,
+        target_type: Option<ImportTarget>,
+        limit: i64,
+    ) -> Result<Vec<ImportJob>, AppError>;
+    async fn list_import_rows(
+        &self,
+        tenant_id: TenantId,
+        organization_id: OrganizationId,
+        import_job_id: DocumentId,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Vec<ImportRow>, AppError>;
+    async fn get_opening_stock_batch(
+        &self,
+        tenant_id: TenantId,
+        organization_id: OrganizationId,
+        batch_id: DocumentId,
+    ) -> Result<Option<OpeningStockBatch>, AppError>;
+    async fn find_opening_stock_batch_by_idempotency(
+        &self,
+        tenant_id: TenantId,
+        organization_id: OrganizationId,
+        idempotency_key: &str,
+    ) -> Result<Option<OpeningStockBatch>, AppError>;
+    async fn list_opening_stock_batches(
+        &self,
+        tenant_id: TenantId,
+        organization_id: OrganizationId,
+        limit: i64,
+    ) -> Result<Vec<OpeningStockBatch>, AppError>;
+    async fn list_opening_stock_lines(
+        &self,
+        tenant_id: TenantId,
+        organization_id: OrganizationId,
+        batch_id: DocumentId,
+    ) -> Result<Vec<OpeningStockLine>, AppError>;
+    async fn list_reel_codes(&self, tenant_id: TenantId) -> Result<Vec<String>, AppError>;
     async fn list_warehouse_racks(
         &self,
         tenant_id: TenantId,
@@ -348,6 +404,11 @@ pub trait Database: Send + Sync + InvoiceDatabase {
         tenant_id: TenantId,
         organization_id: OrganizationId,
         reel_id: ReelId,
+    ) -> Result<Vec<QualityInspection>, AppError>;
+    async fn list_quality_inspections_for_organization(
+        &self,
+        tenant_id: TenantId,
+        organization_id: OrganizationId,
     ) -> Result<Vec<QualityInspection>, AppError>;
     async fn get_quality_inspection(
         &self,
@@ -401,6 +462,75 @@ pub trait Database: Send + Sync + InvoiceDatabase {
         tenant_id: TenantId,
         event_type: &str,
     ) -> Result<Vec<OutboxEvent>, AppError>;
+    async fn claim_outbox_events(
+        &self,
+        tenant_id: TenantId,
+        event_types: &[String],
+        lease_token: Uuid,
+        lease_until: OffsetDateTime,
+        now: OffsetDateTime,
+        limit: i64,
+    ) -> Result<Vec<OutboxLease>, AppError>;
+    async fn acknowledge_outbox_event(
+        &self,
+        event_id: Uuid,
+        lease_token: Uuid,
+        now: OffsetDateTime,
+    ) -> Result<bool, AppError>;
+    async fn retry_outbox_event(
+        &self,
+        event_id: Uuid,
+        lease_token: Uuid,
+        now: OffsetDateTime,
+        next_attempt_at: OffsetDateTime,
+        error: &str,
+        retryable: bool,
+    ) -> Result<bool, AppError>;
+    async fn outbox_stats(&self, tenant_id: TenantId) -> Result<OutboxStats, AppError>;
+    async fn get_background_job(
+        &self,
+        tenant_id: TenantId,
+        organization_id: OrganizationId,
+        job_id: DocumentId,
+    ) -> Result<Option<BackgroundJob>, AppError>;
+    async fn list_background_jobs(
+        &self,
+        tenant_id: TenantId,
+        organization_id: OrganizationId,
+        status: Option<BackgroundJobStatus>,
+        limit: i64,
+    ) -> Result<Vec<BackgroundJob>, AppError>;
+    async fn find_background_job_by_idempotency(
+        &self,
+        tenant_id: TenantId,
+        organization_id: OrganizationId,
+        created_by: UserId,
+        kind: &str,
+        idempotency_key: &str,
+    ) -> Result<Option<BackgroundJob>, AppError>;
+    async fn list_expired_background_jobs(
+        &self,
+        tenant_id: TenantId,
+        now: OffsetDateTime,
+        limit: i64,
+    ) -> Result<Vec<BackgroundJob>, AppError>;
+    async fn claim_background_jobs(
+        &self,
+        tenant_id: TenantId,
+        kind: &str,
+        lease_token: Uuid,
+        lease_until: OffsetDateTime,
+        now: OffsetDateTime,
+        limit: i64,
+    ) -> Result<Vec<BackgroundJobLease>, AppError>;
+    async fn renew_background_job(
+        &self,
+        tenant_id: TenantId,
+        organization_id: OrganizationId,
+        job_id: DocumentId,
+        lease_token: Uuid,
+        lease_until: OffsetDateTime,
+    ) -> Result<bool, AppError>;
     /// 当前租户的订单预留；传入订单 ID 时只返回该订单的预留。
     async fn list_stock_reservations(
         &self,
@@ -728,8 +858,69 @@ pub trait Transaction: Send + InvoiceTransaction {
     async fn insert_attachment(&mut self, attachment: &Attachment) -> Result<(), AppError>;
 
     async fn insert_company(&mut self, company: &Company) -> Result<(), AppError>;
+    async fn insert_import_job(&mut self, job: &ImportJob) -> Result<(), AppError>;
+    async fn lock_import_job(
+        &mut self,
+        tenant_id: TenantId,
+        organization_id: OrganizationId,
+        import_job_id: DocumentId,
+    ) -> Result<Option<ImportJob>, AppError>;
+    async fn update_import_job(
+        &mut self,
+        job: &ImportJob,
+        expected_version: i64,
+    ) -> Result<(), AppError>;
+    async fn replace_import_rows(
+        &mut self,
+        import_job_id: DocumentId,
+        rows: &[ImportRow],
+    ) -> Result<(), AppError>;
+    async fn update_import_rows(
+        &mut self,
+        import_job_id: DocumentId,
+        rows: &[ImportRow],
+    ) -> Result<(), AppError>;
+    async fn lock_opening_stock_batch(
+        &mut self,
+        tenant_id: TenantId,
+        organization_id: OrganizationId,
+        batch_id: DocumentId,
+    ) -> Result<Option<OpeningStockBatch>, AppError>;
+    async fn insert_opening_stock_batch(
+        &mut self,
+        batch: &OpeningStockBatch,
+    ) -> Result<(), AppError>;
+    async fn update_opening_stock_batch(
+        &mut self,
+        batch: &OpeningStockBatch,
+        expected_version: i64,
+    ) -> Result<(), AppError>;
+    async fn insert_opening_stock_lines(
+        &mut self,
+        lines: &[OpeningStockLine],
+    ) -> Result<(), AppError>;
+    async fn update_opening_stock_lines(
+        &mut self,
+        lines: &[OpeningStockLine],
+    ) -> Result<(), AppError>;
+    async fn list_opening_stock_lines_in_transaction(
+        &mut self,
+        batch_id: DocumentId,
+    ) -> Result<Vec<OpeningStockLine>, AppError>;
+    async fn opening_stock_file_posted(
+        &mut self,
+        tenant_id: TenantId,
+        organization_id: OrganizationId,
+        file_sha256: &str,
+    ) -> Result<bool, AppError>;
+    async fn opening_stock_reel_code_exists(
+        &mut self,
+        tenant_id: TenantId,
+        reel_code: &str,
+    ) -> Result<bool, AppError>;
     async fn insert_warehouse(&mut self, warehouse: &Warehouse) -> Result<(), AppError>;
     async fn insert_sku(&mut self, sku: &Sku) -> Result<(), AppError>;
+    async fn insert_sku_if_absent(&mut self, sku: &Sku) -> Result<bool, AppError>;
     async fn replace_sku_barcodes(
         &mut self,
         tenant_id: TenantId,
@@ -1450,6 +1641,24 @@ pub trait Transaction: Send + InvoiceTransaction {
     ) -> Result<(), AppError>;
     async fn append_audit(&mut self, event: &AuditEvent) -> Result<(), AppError>;
     async fn append_outbox(&mut self, event: &OutboxEvent) -> Result<(), AppError>;
+    async fn append_outbox_with_metadata(
+        &mut self,
+        event: &OutboxEvent,
+        metadata: &OutboxMetadata,
+    ) -> Result<(), AppError>;
+    async fn insert_background_job(&mut self, job: &BackgroundJob) -> Result<(), AppError>;
+    async fn lock_background_job(
+        &mut self,
+        tenant_id: TenantId,
+        organization_id: OrganizationId,
+        job_id: DocumentId,
+    ) -> Result<Option<BackgroundJob>, AppError>;
+    async fn update_background_job(
+        &mut self,
+        job: &BackgroundJob,
+        expected_version: i64,
+        expected_lease_token: Option<Uuid>,
+    ) -> Result<(), AppError>;
 
     async fn insert_partner(&mut self, partner: &BusinessPartner) -> Result<(), AppError>;
     /// 按版本号更新伙伴资料和状态；版本不匹配返回 `AppError::Conflict`。

@@ -208,6 +208,19 @@ pub async fn quality_lifecycle_and_storage_contract(db: Arc<dyn Database>) {
             .len(),
         1
     );
+    assert_eq!(
+        ctx.quality
+            .list_inspections_for_organization(ctx.tenant_id, ctx.organization_id)
+            .await
+            .unwrap(),
+        vec![pending.inspection.clone()]
+    );
+    assert!(ctx
+        .quality
+        .list_inspections_for_organization(ctx.tenant_id, new_id())
+        .await
+        .unwrap()
+        .is_empty());
     assert!(ctx
         .quality
         .list_inspections(ctx.tenant_id, new_id(), reel.id)

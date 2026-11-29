@@ -9,7 +9,8 @@ use cablepilot_core::services::{
     PartnerService, PurchaseService, QualityService, SalesService, SetupService,
 };
 use cablepilot_desktop::backend::{
-    BusinessBackend, ServerConfig, SoloBackend, UploadAttachmentInput, WorkspaceBackend,
+    BusinessBackend, CreateOrderInput, CreatePartnerInput, CreateSalesOrderInput, ServerConfig,
+    SoloBackend, UploadAttachmentInput, WorkspaceBackend,
 };
 use cablepilot_server::state::AppState;
 use sha2::{Digest, Sha256};
@@ -73,9 +74,18 @@ async fn business_backend(object_root: std::path::PathBuf) -> BusinessBackend {
 }
 
 fn upload_input(sku_id: uuid::Uuid, content: Vec<u8>, key: &str) -> UploadAttachmentInput {
+    upload_input_for(AttachmentSourceType::ProductSku, sku_id, content, key)
+}
+
+fn upload_input_for(
+    source_type: AttachmentSourceType,
+    source_id: uuid::Uuid,
+    content: Vec<u8>,
+    key: &str,
+) -> UploadAttachmentInput {
     UploadAttachmentInput {
-        source_type: AttachmentSourceType::ProductSku,
-        source_id: sku_id,
+        source_type,
+        source_id,
         original_name: "电缆图纸.pdf".into(),
         declared_mime: "application/pdf".into(),
         visibility: AttachmentVisibility::Organization,
@@ -163,6 +173,77 @@ async fn exercise_attachment_lifecycle(backend: Arc<dyn WorkspaceBackend>) {
             .unwrap(),
         vec![uploaded]
     );
+
+    // 同一通用 Backend 契约必须覆盖销售订单和采购订单，而不是仅 SKU。
+    let partner = backend
+        .create_partner(CreatePartnerInput {
+            partner_code: "ATTACH-BOTH".into(),
+            partner_type: cablepilot_core::domain::partner::PartnerType::Both,
+            legal_name: "附件订单客户供应商".into(),
+            display_name: "附件订单伙伴".into(),
+            phone: None,
+            email: None,
+            payment_term_days: 30,
+            credit_limit: rust_decimal::Decimal::ZERO,
+        })
+        .await
+        .unwrap();
+    let (sales_order, _) = backend
+        .create_sales_order(CreateSalesOrderInput {
+            customer_id: partner.id,
+            lines: vec![cablepilot_desktop::backend::CreateSalesOrderLineInput {
+                sku_id: sku.id,
+                ordered_qty: rust_decimal::Decimal::ONE,
+                unit_price: rust_decimal::Decimal::ONE,
+            }],
+            note: None,
+        })
+        .await
+        .unwrap();
+    let (purchase_order, _) = backend
+        .create_purchase_order(CreateOrderInput {
+            supplier_id: partner.id,
+            lines: vec![cablepilot_desktop::backend::CreateOrderLineInput {
+                sku_id: sku.id,
+                reel_count: 1,
+                expected_length_m: rust_decimal::Decimal::ONE,
+                unit_cost: rust_decimal::Decimal::ONE,
+            }],
+            note: None,
+        })
+        .await
+        .unwrap();
+    for (source_type, source_id) in [
+        (AttachmentSourceType::SalesOrder, sales_order.id),
+        (AttachmentSourceType::PurchaseOrder, purchase_order.id),
+    ] {
+        let content = b"%PDF-1.7\norder-attachment".to_vec();
+        let request = upload_input_for(
+            source_type,
+            source_id,
+            content.clone(),
+            &format!("attachment-{}-50", source_type.as_code()),
+        );
+        let uploaded = backend.upload_attachment(request.clone()).await.unwrap();
+        assert_eq!(uploaded.source_type, source_type);
+        assert_eq!(uploaded.source_id, source_id);
+        assert_eq!(
+            backend
+                .list_attachments(source_type, source_id)
+                .await
+                .unwrap(),
+            vec![uploaded.clone()]
+        );
+        assert_eq!(
+            backend
+                .download_attachment(uploaded.id)
+                .await
+                .unwrap()
+                .bytes,
+            content
+        );
+        assert_eq!(backend.upload_attachment(request).await.unwrap(), uploaded);
+    }
 
     let missing_source = upload_input(
         uuid::Uuid::new_v4(),

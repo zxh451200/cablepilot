@@ -5,6 +5,7 @@
 
 use crate::app::CablePilotApp;
 use crate::theme::{self, color};
+use crate::views::attachments;
 use crate::views::reserve::reservation_summary;
 use crate::workbench::{field, section_title, text_of};
 use cablepilot_core::domain::partner::PartnerType;
@@ -61,9 +62,12 @@ pub struct SalesForm {
     customer_id: Option<Uuid>,
     order_lines: Vec<OrderLineDraft>,
     selected_order: Option<Uuid>,
+    /// 附件面板独立选择，避免交付/取消表单清除附件待重试请求。
+    attachment_order: Option<Uuid>,
     deliver: Option<DeliverDraft>,
     order_action: Option<OrderActionDraft>,
     action_reason: Option<Entity<InputState>>,
+    pub(crate) attachments: crate::views::attachments::AttachmentPanel,
 }
 
 struct OrderLineDraft {
@@ -258,6 +262,23 @@ pub fn render(
             .iter()
             .any(|line| line.delivered_qty.value() > Decimal::ZERO);
         let mut actions = div().flex().flex_row().gap_1();
+        actions = actions.child(action_button(
+            format!("so-attachments-{order_id}"),
+            "附件",
+            cx,
+            move |app, cx| {
+                let wb = app.workbench.as_mut().unwrap();
+                if wb.sales_form.attachments.is_blocking()
+                    && wb.sales_form.attachment_order != Some(order_id)
+                {
+                    wb.set_error("附件正在处理或上传结果待确认，暂不能切换销售订单。");
+                    cx.notify();
+                    return;
+                }
+                wb.sales_form.attachment_order = Some(order_id);
+                cx.notify();
+            },
+        ));
         if order.status == SalesOrderStatus::Draft
             && !matches!(
                 order.approval_status,
@@ -381,6 +402,29 @@ pub fn render(
     // ---- 取消 / 关闭原因表单 ----
     let order_action_form = render_order_action_form(wb, window, cx);
 
+    let selected_sales_order = wb.sales_form.attachment_order.and_then(|selected_id| {
+        wb.sales_orders
+            .iter()
+            .find(|(order, _)| order.id == selected_id)
+            .map(|(order, _)| (order.document_no.clone(), order.id))
+    });
+    let selected_order_attachments = if let Some((document_no, order_id)) = selected_sales_order {
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(section_title(&format!("销售订单附件 · {document_no}")))
+            .child(attachments::render(
+                wb,
+                cablepilot_core::domain::attachment::AttachmentSourceType::SalesOrder,
+                order_id,
+                cx,
+            ))
+            .into_any_element()
+    } else {
+        div().into_any_element()
+    };
+
     // ---- 建单表单 ----
     let create_form = render_create_form(wb, &customers, window, cx);
 
@@ -395,6 +439,7 @@ pub fn render(
         .child(pending_table)
         .child(section_title("销售订单"))
         .child(order_table)
+        .child(selected_order_attachments)
         .child(order_action_form)
         .child(create_form)
         .child(section_title("交付"))
