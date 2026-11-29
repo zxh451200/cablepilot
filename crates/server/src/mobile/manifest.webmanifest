@@ -1,0 +1,10 @@
+{
+  "name": "缆擎手机入库",
+  "short_name": "手机入库",
+  "start_url": "/mobile",
+  "display": "standalone",
+  "background_color": "#eef3f0",
+  "theme_color": "#173d35",
+  "lang": "zh-CN",
+  "icons": [{ "src": "/mobile/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any maskable" }]
+}

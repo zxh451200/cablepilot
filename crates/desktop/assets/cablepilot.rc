@@ -1,0 +1,42 @@
+﻿#ifndef CABLEPILOT_VERSION
+#error CABLEPILOT_VERSION must be provided by build.rs
+#endif
+#ifndef CABLEPILOT_VERSION_STRING
+#error CABLEPILOT_VERSION_STRING must be provided by build.rs
+#endif
+
+#define CABLEPILOT_ICON 1
+CABLEPILOT_ICON ICON "assets/cablepilot.ico"
+
+1 VERSIONINFO
+ FILEVERSION CABLEPILOT_VERSION
+ PRODUCTVERSION CABLEPILOT_VERSION
+ FILEFLAGSMASK 0x3fL
+#ifdef _DEBUG
+ FILEFLAGS 0x1L
+#else
+ FILEFLAGS 0x0L
+#endif
+ FILEOS 0x40004L
+ FILETYPE 0x1L
+ FILESUBTYPE 0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "080404B0"
+        BEGIN
+            VALUE "CompanyName", "CablePilot\0"
+            VALUE "FileDescription", "缆擎 CablePilot 桌面客户端\0"
+            VALUE "FileVersion", CABLEPILOT_VERSION_STRING "\0"
+            VALUE "InternalName", "CablePilot\0"
+            VALUE "LegalCopyright", "Copyright (C) CablePilot\0"
+            VALUE "OriginalFilename", "CablePilot.exe\0"
+            VALUE "ProductName", "CablePilot\0"
+            VALUE "ProductVersion", CABLEPILOT_VERSION_STRING "\0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0804, 1200
+    END
+END

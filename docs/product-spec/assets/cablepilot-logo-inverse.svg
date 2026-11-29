@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="720" height="180" viewBox="0 0 720 180" role="img" aria-labelledby="title">
+  <title id="title">缆擎 CablePilot</title>
+  <defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#42D6E8"/><stop offset=".55" stop-color="#268DDB"/><stop offset="1" stop-color="#7C83F4"/></linearGradient></defs>
+  <g transform="translate(18 18)">
+    <rect x="4" y="4" width="144" height="144" rx="34" fill="#102238" stroke="#2D4962" stroke-width="2"/>
+    <path d="M38 47 C38 34 50 24 64 24 H88 C102 24 114 34 114 47 V105 C114 118 103 128 90 128 H62 C49 128 38 118 38 105 Z" fill="none" stroke="url(#g)" stroke-width="8" stroke-linecap="round"/>
+    <ellipse cx="76" cy="76" rx="26" ry="40" fill="none" stroke="#E8F6FF" stroke-width="7"/>
+    <ellipse cx="76" cy="76" rx="10" ry="17" fill="#102238" stroke="#53D8E9" stroke-width="7"/>
+    <path d="M76 59 L88 76 L75 76 L66 94 L70 79 L60 79 Z" fill="#53D8E9"/>
+    <path d="M112 46 H129 C137 46 142 52 142 60 V86 C142 94 136 100 128 100 H113" fill="none" stroke="#F3A84B" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/>
+    <circle cx="128" cy="100" r="5" fill="#F3A84B"/>
+  </g>
+  <g transform="translate(190 44)">
+    <text x="0" y="61" fill="#F2F7FC" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" font-size="64" font-weight="800" letter-spacing="3">缆擎</text>
+    <text x="4" y="103" fill="#B6C8D9" font-family="Inter, Segoe UI, Arial, sans-serif" font-size="23" font-weight="700" letter-spacing="6">CABLEPILOT</text>
+    <text x="4" y="129" fill="#8198AE" font-family="Inter, Segoe UI, Arial, sans-serif" font-size="12" font-weight="600" letter-spacing="2.8">INTELLIGENT CABLE BUSINESS PLATFORM</text>
+  </g>
+</svg>

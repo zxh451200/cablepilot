@@ -1,0 +1,26 @@
+[package]
+name = "cablepilot-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# 业务核心：领域规则 + 业务服务 + 数据库接口（trait）。
+# 不依赖任何具体数据库、UI 或 HTTP 框架。
+[dependencies]
+argon2 = { version = "0.5", features = ["password-hash"] }
+rand = "0.8"
+async-trait.workspace = true
+hex.workspace = true
+rust_decimal.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+time.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+cablepilot-storage.workspace = true
+tokio.workspace = true

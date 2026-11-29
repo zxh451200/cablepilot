@@ -1,0 +1,25 @@
+[package]
+name = "cablepilot-storage"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# 数据库实现：SQLite（Solo 单机）和 PostgreSQL（Business 企业服务器）。
+# 两者都实现 cablepilot-core 里的 `Database` / `Transaction` trait。
+[dependencies]
+async-trait.workspace = true
+cablepilot-core.workspace = true
+rust_decimal.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sqlx = { workspace = true, features = ["sqlite", "postgres", "rust_decimal"] }
+time.workspace = true
+tokio = { workspace = true, features = ["fs"] }
+uuid = { workspace = true, features = ["v4"] }
+
+[dev-dependencies]
+hex.workspace = true
+sha2.workspace = true
+tempfile.workspace = true

@@ -1,0 +1,17 @@
+/target/
+/target-*/
+/dist/
+/cache/
+
+.env
+.env.*
+!.env.example
+*.log
+*.pdb
+*.ilk
+*.exp
+
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

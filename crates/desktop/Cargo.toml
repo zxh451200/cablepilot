@@ -1,0 +1,43 @@
+[package]
+name = "cablepilot-desktop"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+build = "build.rs"
+
+# 桌面客户端：GPUI 原生界面 + GPUI Kit（Longbridge 维护的 GPUI 组件库，Apache-2.0）。
+# gpui-kit 已锁定并重新导出匹配版本的 GPUI，所以只需要这一个 UI 依赖。
+[dependencies]
+async-trait.workspace = true
+cablepilot-core.workspace = true
+cablepilot-storage.workspace = true
+directories.workspace = true
+hex.workspace = true
+gpui-kit = "0.7"
+printpdf = { version = "0.13", default-features = false }
+qrcode = { version = "0.14", default-features = false }
+reqwest.workspace = true
+rfd.workspace = true
+rust_decimal.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+sqlx.workspace = true
+time.workspace = true
+tokio.workspace = true
+uuid.workspace = true
+zip = { version = "0.6", default-features = false, features = ["deflate"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.52", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Cryptography", "Win32_Graphics_Gdi", "Win32_Graphics_Printing", "Win32_Storage_FileSystem", "Win32_Storage_Xps", "Win32_System_Memory"] }
+
+[target.'cfg(target_os = "windows")'.build-dependencies]
+embed-resource = "=3.0.12"
+
+# Business 模式联调测试：直接复用服务端 router（内存 SQLite 当后端）。
+[dev-dependencies]
+axum.workspace = true
+cablepilot-server = { path = "../server" }
+tempfile.workspace = true
