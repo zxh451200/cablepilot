@@ -105,13 +105,16 @@ PostgreSQL 说明：当前未配置 `CABLEPILOT_TEST_DATABASE_URL`，PostgreSQL 
 | 手机页面响应式 | 通过 | Playwright + Chrome 在 320/360/390px 下核对配对、入库、商品、设备和扫描页；无横向溢出、无小于 44px 的触摸目标、无 console/page error |
 | 手机页面状态 | 通过 | 未绑定时隐藏已绑设备与确认入库；登录后显示、登出后隐藏；长商品名/设备名可换行，配对码自适应字号 |
 | 手机入库文档 | 通过 | 产品规格新增 10.3 手机入库 companion，并修正“移动端不作为首发目标”的旧表述；明确复用现有入库 API、HTTPS、权限、撤销和幂等边界 |
-| 桌面 25 页原生回归 | 通过 | 最新调试可执行文件以 DPI 感知 `PrintWindow(PW_RENDERFULLCONTENT)` 逐页截图；25 个导航项均成功切换，报表、开票、用户和设置内容完整可见。为覆盖可滚动侧栏底部项目，审计窗口临时加高至 1600×1500 |
+| 桌面 25 页原生回归 | 通过 | 最新调试可执行文件以 DPI 感知 `PrintWindow(PW_RENDERFULLCONTENT)` 逐页截图；25 个导航项均成功切换，25 张原图与 5×5 总览图已逐页核对，未发现裁切、重叠、缺控件或布局回退。为覆盖可滚动侧栏底部项目，审计窗口临时加高至 1600×1500 |
 | 销售与采购字段权限 | 通过 | 修复通用财务脱敏提前删除单价的问题；`sales.unit_price` 与 `purchase_price` 分别独立控制，财务金额权限仍保持拒绝；新增“拒绝财务金额但允许业务单价”的双向回归 |
 | 开票未知交接对账 | 通过 | 修复取消申请时仅读取存储层默认 `reconciled=false`、不识别审计对账标记的问题；对账后取消回归通过，未对账时仍保持冻结 |
 | 外部发票列表授权 | 通过 | 修复只检查外部发票本身、未检查父开票申请范围的问题；父申请不可见时外部发票一并隐藏，开票 RBAC 回归通过 |
 | 物流 HTTP 契约 | 通过 | 修正交付二元组、聚合对象与 ID 的响应路径及业务校验 422 契约；签收数量不守恒在服务边界转为业务校验，不再误报 500；HTTP 与 Core 物流生命周期回归通过 |
 | 库位 HTTP 与幂等 | 通过 | 修正盘号管理 SKU、库位/盘号聚合 ID 路径；移库冻结桶零值统一序列化为 `0`，消除首次响应 `-0` 与幂等重放 `0` 的不一致；Core 负零回归与库位 HTTP 2 项通过 |
 | 库存规划 HTTP 契约 | 通过 | 刷新、告警确认和采购建议转换时间字段统一使用 RFC 3339；快照、告警、建议与草稿响应时间不再序列化为元组；库存策略 3 项与调拨 2 项 HTTP 回归通过 |
+| 最终全工作区测试 | 通过 | `cargo test --workspace --all-targets -j 1`：42 个测试套件，470 项通过、0 失败、1 项 Windows 后台打印测试按设计忽略 |
+| 最新桌面构建与单测 | 通过 | `CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 cargo build -p cablepilot-desktop -j 1` 构建成功；Desktop Business 集成测试 16/16 通过 |
+| 库存规划时间格式兼容 | 通过 | 新数据统一序列化为 RFC 3339；旧内测九元素时间数组仍可读取，`timestamps_serialize_as_rfc3339_and_read_legacy_tuples` 回归通过 |
 | 最终严格 Clippy | 通过 | `cargo clippy --workspace --all-targets -j 1 -- -D warnings`，Core、Storage、Server、Desktop 全部通过 |
 
 ## 规格完成度（2026-11-29）
