@@ -2,6 +2,7 @@ pub mod attachment;
 pub mod background;
 pub mod cutting;
 pub mod deployment;
+pub mod edition;
 pub mod error;
 pub mod finance;
 pub mod fulfillment;

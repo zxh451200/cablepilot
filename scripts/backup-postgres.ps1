@@ -261,5 +261,11 @@ catch {
     throw
 }
 finally {
-    if (Test-Path -LiteralPath $tempAttachments) { Remove-Item -LiteralPath $tempAttachments -Recurse -Force }
+    if (Test-Path -LiteralPath $tempAttachments) {
+        $tempInfo = Get-Item -LiteralPath $tempAttachments -Force
+        if ($tempInfo.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+            throw 'Refusing to recursively clean a replaced attachment staging link.'
+        }
+        Remove-Item -LiteralPath $tempAttachments -Recurse -Force
+    }
 }

@@ -39,6 +39,15 @@ struct AllocatedPaymentRequest<'a> {
 }
 
 #[derive(Serialize)]
+struct VoidDocumentRequest<'a> {
+    tenant_id: TenantId,
+    organization_id: OrganizationId,
+    finance_document_id: DocumentId,
+    expected_version: i64,
+    reason: &'a str,
+}
+
+#[derive(Serialize)]
 struct ReversalRequest<'a> {
     tenant_id: TenantId,
     organization_id: OrganizationId,
@@ -413,6 +422,117 @@ impl FinanceService {
             .await
     }
 
+    /// 作废未核销的正向财务单据；状态、作废时间、审计、Outbox 和幂等响应原子提交。
+    pub async fn void_document(
+        &self,
+        tenant_id: TenantId,
+        organization_id: OrganizationId,
+        document_id: DocumentId,
+        actor_user_id: UserId,
+        expected_version: i64,
+        reason: &str,
+        idempotency_key: &str,
+    ) -> Result<FinanceDocument, AppError> {
+        let reason = reason.trim();
+        if reason.is_empty() {
+            return Err(AppError::Validation("作废原因不能为空".into()));
+        }
+        validate_key(idempotency_key)?;
+        let request = VoidDocumentRequest {
+            tenant_id,
+            organization_id,
+            finance_document_id: document_id,
+            expected_version,
+            reason,
+        };
+        let request_hash = hash_request(&request)?;
+        let mut tx = self.db.begin().await?;
+        match tx
+            .claim_idempotency(tenant_id, idempotency_key, &request_hash)
+            .await?
+        {
+            IdempotencyClaim::Replay(json) => {
+                return serde_json::from_str(&json)
+                    .map_err(|e| AppError::Storage(format!("幂等作废结果无法解析：{e}")));
+            }
+            IdempotencyClaim::New => {}
+        }
+        let mut document = tx
+            .find_finance_document_for_update(tenant_id, organization_id, document_id)
+            .await?
+            .ok_or_else(|| AppError::NotFound(format!("财务单据 {document_id}")))?;
+        if document.status == FinanceStatus::Void {
+            return Err(AppError::Conflict(format!(
+                "单据 {} 已作废",
+                document.document_no
+            )));
+        }
+        if document.version != expected_version {
+            return Err(AppError::Conflict(format!(
+                "单据 {} 当前版本 {}，请求版本 {} 已过期",
+                document.document_no, document.version, expected_version
+            )));
+        }
+        if document.amount.value() <= Decimal::ZERO {
+            return Err(AppError::Conflict(format!(
+                "单据 {} 是退货贷项，不能直接作废",
+                document.document_no
+            )));
+        }
+        if document.settled_amount.value() != Decimal::ZERO
+            || document.status != FinanceStatus::Open
+        {
+            return Err(AppError::Conflict(format!(
+                "单据 {} 已有核销或已结状态，请先按原分配整笔冲销；作废不会删除收付款历史",
+                document.document_no
+            )));
+        }
+        let now = OffsetDateTime::now_utc();
+        tx.mark_finance_document_void(
+            tenant_id,
+            organization_id,
+            document_id,
+            expected_version,
+            now,
+        )
+        .await?;
+        document.status = FinanceStatus::Void;
+        document.version = expected_version + 1;
+        let detail = serde_json::json!({
+            "finance_document_id": document.id,
+            "document_no": document.document_no,
+            "previous_version": expected_version,
+            "version": document.version,
+            "reason": reason,
+            "voided_at": now.to_string(),
+        });
+        tx.append_audit(&AuditEvent {
+            id: new_id(),
+            tenant_id,
+            actor_user_id: Some(actor_user_id),
+            action: "finance.document_voided".into(),
+            target_type: "finance_document".into(),
+            target_id: document_id,
+            detail: detail.clone(),
+            occurred_at: now,
+        })
+        .await?;
+        tx.append_outbox(&OutboxEvent {
+            id: new_id(),
+            tenant_id,
+            event_type: "finance.document_voided".into(),
+            payload: detail,
+            created_at: now,
+        })
+        .await?;
+        let response = serde_json::to_string(&document)
+            .map_err(|e| AppError::Storage(format!("财务作废结果无法序列化：{e}")))?;
+        tx.save_idempotency_response(tenant_id, idempotency_key, &response)
+            .await?;
+        tx.commit().await?;
+        Ok(document)
+    }
+
     /// 按统计时点、到期日范围、方向、伙伴和账龄区间查询未核销项目。
     pub async fn aging(
         &self,
@@ -455,7 +575,7 @@ impl FinanceService {
         let mut overdue_total = Money::ZERO;
 
         for (mut document, settled_amount) in snapshots {
-            // 作废时间尚无常驻历史字段，不能把当前作废状态伪造成历史状态。
+            // 存储层已按 voided_at 还原时点状态；未知作废时间的旧数据仍保守排除。
             if document.status == FinanceStatus::Void || document.amount.value() <= Decimal::ZERO {
                 continue;
             }

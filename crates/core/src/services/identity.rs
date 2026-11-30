@@ -6,10 +6,10 @@
 
 use crate::domain::identity::{
     permission, AuthContext, AuthorizationPolicy, AuthorizationSettings, DefaultRole,
-    IssuedMobileSession, ManagedUser, MobilePairing, NewRole, NewUser, Role, RoleUpdate,
-    SessionInfo, SessionKind, UserAccount, UserStatus, DEFAULT_ROLES,
+    IssuedMobileSession, ManagedUser, MobilePairing, NewRole, NewTeam, NewUser, Role, RoleUpdate,
+    SessionInfo, SessionKind, Team, UserAccount, UserStatus, DEFAULT_ROLES,
 };
-use crate::domain::ids::{new_id, RoleId, TenantId, UserId};
+use crate::domain::ids::{new_id, RoleId, TeamId, TenantId, UserId};
 use crate::repository::{AuditEvent, Database, Transaction};
 use crate::AppError;
 use argon2::password_hash::{PasswordHasher, PasswordVerifier, SaltString};
@@ -65,6 +65,12 @@ pub trait IdentityStore: Database + Send + Sync {
         tenant_id: TenantId,
         role_id: RoleId,
     ) -> Result<Vec<AuditEvent>, AppError>;
+    async fn list_teams(&self, tenant_id: TenantId) -> Result<Vec<Team>, AppError>;
+    async fn active_team_ids(
+        &self,
+        tenant_id: TenantId,
+        user_id: UserId,
+    ) -> Result<Vec<TeamId>, AppError>;
 }
 
 /// 身份生命周期写事务。`lock_user` 在 PostgreSQL 锁用户行，SQLite 写事务
@@ -97,6 +103,24 @@ pub trait IdentityTransaction: Transaction {
         tenant_id: TenantId,
         role_id: RoleId,
     ) -> Result<Vec<UserId>, AppError>;
+    async fn lock_team(
+        &mut self,
+        tenant_id: TenantId,
+        team_id: TeamId,
+    ) -> Result<Option<Team>, AppError>;
+    async fn team_code_exists(
+        &mut self,
+        tenant_id: TenantId,
+        team_code: &str,
+    ) -> Result<bool, AppError>;
+    async fn insert_team(&mut self, team: &Team) -> Result<(), AppError>;
+    async fn replace_team_members(
+        &mut self,
+        tenant_id: TenantId,
+        team_id: TeamId,
+        expected_version: i64,
+        member_user_ids: &[UserId],
+    ) -> Result<Team, AppError>;
     async fn list_active_admin_user_ids(
         &mut self,
         tenant_id: TenantId,
@@ -116,6 +140,11 @@ pub trait IdentityTransaction: Transaction {
         tenant_id: TenantId,
         user_id: UserId,
     ) -> Result<AuthorizationPolicy, AppError>;
+    async fn active_team_ids(
+        &mut self,
+        tenant_id: TenantId,
+        user_id: UserId,
+    ) -> Result<Vec<TeamId>, AppError>;
     async fn authorization_for_subject(
         &mut self,
         tenant_id: TenantId,
@@ -454,6 +483,7 @@ impl IdentityService {
             ));
         }
         let authorization = tx.authorization_snapshot(tenant_id, user_id).await?;
+        let team_ids = tx.active_team_ids(tenant_id, user_id).await?;
         tx.insert_session(
             tenant_id,
             user_id,
@@ -476,6 +506,7 @@ impl IdentityService {
             display_name: user.display_name,
             permissions: user.permissions,
             authorization,
+            team_ids,
         };
         Ok(IssuedSession {
             token,
@@ -724,6 +755,147 @@ impl IdentityService {
     ) -> Result<Vec<AuditEvent>, AppError> {
         self.require_user(tenant_id, user_id).await?;
         self.db.list_user_audit(tenant_id, user_id).await
+    }
+
+    pub async fn list_teams(&self, tenant_id: TenantId) -> Result<Vec<Team>, AppError> {
+        self.db.list_teams(tenant_id).await
+    }
+
+    pub async fn create_team(
+        &self,
+        tenant_id: TenantId,
+        actor_user_id: UserId,
+        mut input: NewTeam,
+        idempotency_key: &str,
+    ) -> Result<Team, AppError> {
+        validate_role_key(idempotency_key)?;
+        input.team_code = input.team_code.trim().to_string();
+        input.team_name = input.team_name.trim().to_string();
+        input.validate()?;
+        let request_hash = hash_role_request("team.create", tenant_id, &input)?;
+        let mut tx = self.db.begin_identity().await?;
+        match tx
+            .claim_idempotency(tenant_id, idempotency_key, &request_hash)
+            .await?
+        {
+            crate::repository::IdempotencyClaim::Replay(json) => {
+                return serde_json::from_str(&json)
+                    .map_err(|e| AppError::Storage(format!("幂等团队结果无法解析：{e}")));
+            }
+            crate::repository::IdempotencyClaim::New => {}
+        }
+        self.lock_identity_tenant(&mut tx, tenant_id).await?;
+        if tx.team_code_exists(tenant_id, &input.team_code).await? {
+            return Err(AppError::Conflict(format!(
+                "团队编码 {} 已存在",
+                input.team_code
+            )));
+        }
+        let team = Team {
+            id: new_id(),
+            tenant_id,
+            team_code: input.team_code,
+            team_name: input.team_name,
+            status: crate::domain::identity::TeamStatus::Active,
+            member_user_ids: Vec::new(),
+            version: 1,
+        };
+        tx.insert_team(&team).await?;
+        tx.append_audit(&audit_event(
+            tenant_id,
+            Some(actor_user_id),
+            "team.created",
+            "team",
+            team.id,
+            serde_json::json!({ "team_code": team.team_code, "team_name": team.team_name }),
+        ))
+        .await?;
+        save_role_response(&mut tx, tenant_id, idempotency_key, &team).await?;
+        tx.commit().await?;
+        Ok(team)
+    }
+
+    pub async fn replace_team_members(
+        &self,
+        tenant_id: TenantId,
+        actor_user_id: UserId,
+        team_id: TeamId,
+        member_user_ids: &[UserId],
+        expected_version: i64,
+        idempotency_key: &str,
+    ) -> Result<Team, AppError> {
+        validate_role_key(idempotency_key)?;
+        let mut members = member_user_ids.to_vec();
+        members.sort_unstable();
+        members.dedup();
+        let request_hash = hash_role_request(
+            "team.members.replace",
+            tenant_id,
+            &(&team_id, &members, expected_version),
+        )?;
+        let mut tx = self.db.begin_identity().await?;
+        match tx
+            .claim_idempotency(tenant_id, idempotency_key, &request_hash)
+            .await?
+        {
+            crate::repository::IdempotencyClaim::Replay(json) => {
+                return serde_json::from_str(&json)
+                    .map_err(|e| AppError::Storage(format!("幂等团队成员结果无法解析：{e}")));
+            }
+            crate::repository::IdempotencyClaim::New => {}
+        }
+        self.lock_identity_tenant(&mut tx, tenant_id).await?;
+        let previous = tx
+            .lock_team(tenant_id, team_id)
+            .await?
+            .ok_or_else(|| AppError::NotFound(format!("团队 {team_id}")))?;
+        if previous.version != expected_version {
+            return Err(AppError::Conflict(format!(
+                "团队 {} 已被其他操作修改（版本 {}）",
+                previous.team_code, expected_version
+            )));
+        }
+        let team = tx
+            .replace_team_members(tenant_id, team_id, expected_version, &members)
+            .await?;
+        let mut affected: Vec<UserId> = previous
+            .member_user_ids
+            .iter()
+            .copied()
+            .filter(|user_id| !members.contains(user_id))
+            .collect();
+        affected.extend(
+            members
+                .iter()
+                .copied()
+                .filter(|user_id| !previous.member_user_ids.contains(user_id)),
+        );
+        affected.sort_unstable();
+        affected.dedup();
+        let mut revoked = 0_u64;
+        for user_id in &affected {
+            self.lock_user_unchecked(&mut tx, tenant_id, *user_id)
+                .await?;
+            tx.bump_user_authz_version(tenant_id, *user_id).await?;
+            revoked += tx.revoke_user_sessions(tenant_id, *user_id).await?;
+        }
+        tx.append_audit(&audit_event(
+            tenant_id,
+            Some(actor_user_id),
+            "team.members_replaced",
+            "team",
+            team_id,
+            serde_json::json!({
+                "previous_member_user_ids": previous.member_user_ids,
+                "member_user_ids": members,
+                "version": team.version,
+                "revoked_sessions": revoked,
+            }),
+        ))
+        .await?;
+        save_role_response(&mut tx, tenant_id, idempotency_key, &team).await?;
+        tx.commit().await?;
+        Ok(team)
     }
 
     /// 列出租户的角色目录（不含软删除角色）。
@@ -1339,14 +1511,14 @@ fn hash_role_request<T: serde::Serialize>(
     Ok(hex::encode(Sha256::digest(bytes)))
 }
 
-async fn save_role_response(
+async fn save_role_response<T: serde::Serialize>(
     tx: &mut Box<dyn IdentityTransaction>,
     tenant_id: TenantId,
     idempotency_key: &str,
-    role: &Role,
+    response: &T,
 ) -> Result<(), AppError> {
-    let response = serde_json::to_string(role)
-        .map_err(|e| AppError::Storage(format!("角色响应无法序列化：{e}")))?;
+    let response = serde_json::to_string(response)
+        .map_err(|e| AppError::Storage(format!("身份响应无法序列化：{e}")))?;
     tx.save_idempotency_response(tenant_id, idempotency_key, &response)
         .await
 }

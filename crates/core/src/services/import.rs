@@ -1,6 +1,8 @@
 #[path = "import_parser.rs"]
 pub(crate) mod import_parser;
 
+use crate::services::import::import_parser::parse_with;
+
 use crate::domain::identity::AuthContext;
 use crate::domain::ids::{new_id, OrganizationId, TenantId};
 use crate::domain::import::{
@@ -15,6 +17,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 const COMMIT_BATCH_SIZE: usize = 500;
+const SCAN_BATCH_SIZE: usize = 500;
+const SCAN_CHANNEL_CAPACITY: usize = SCAN_BATCH_SIZE * 2;
 
 #[derive(Clone)]
 pub struct ImportService {
@@ -194,35 +198,6 @@ impl ImportService {
             tx.commit().await?;
             job
         };
-        let parsed = match import_parser::parse(&job.file_name, &job.file_content) {
-            Ok(parsed) => parsed,
-            Err(error) => {
-                return self
-                    .fail(
-                        actor,
-                        organization_id,
-                        import_job_id,
-                        "IMPORT_PARSE_FAILED",
-                        &error.to_string(),
-                        false,
-                    )
-                    .await
-            }
-        };
-        let rows: Vec<_> = parsed
-            .rows
-            .into_iter()
-            .map(|(row_no, raw)| ImportRow {
-                import_job_id,
-                row_no,
-                business_key: String::new(),
-                status: ImportRowStatus::Pending,
-                values: serde_json::json!({"raw": raw, "mapped": {}}),
-                errors: Vec::new(),
-                warnings: Vec::new(),
-                entity_id: None,
-            })
-            .collect();
         let mut tx = self.db.begin().await?;
         let mut current = lock_job(&mut tx, actor.tenant_id, organization_id, import_job_id)
             .await?
@@ -233,8 +208,62 @@ impl ImportService {
         if current.version != job.version {
             return Err(AppError::Conflict("导入作业版本已变化".into()));
         }
-        current.finish_scanning(parsed.headers, rows.len())?;
-        tx.replace_import_rows(import_job_id, &rows).await?;
+        tx.replace_import_rows(import_job_id, &[]).await?;
+
+        let file_name = job.file_name.clone();
+        let file_content = job.file_content;
+        let (row_tx, mut row_rx) =
+            tokio::sync::mpsc::channel::<(usize, serde_json::Value)>(SCAN_CHANNEL_CAPACITY);
+        let parser = tokio::task::spawn_blocking(move || {
+            parse_with(&file_name, &file_content, |row_no, raw| {
+                row_tx
+                    .blocking_send((row_no, raw))
+                    .map_err(|_| AppError::Storage("导入解析结果接收已关闭".into()))
+            })
+        });
+
+        let mut rows = Vec::with_capacity(SCAN_BATCH_SIZE);
+        let mut total_rows = 0_usize;
+        while let Some((row_no, raw)) = row_rx.recv().await {
+            rows.push(ImportRow {
+                import_job_id,
+                row_no,
+                business_key: String::new(),
+                status: ImportRowStatus::Pending,
+                values: serde_json::json!({"raw": raw, "mapped": {}}),
+                errors: Vec::new(),
+                warnings: Vec::new(),
+                entity_id: None,
+            });
+            total_rows += 1;
+            if rows.len() == SCAN_BATCH_SIZE {
+                tx.insert_import_rows(&rows).await?;
+                rows.clear();
+            }
+        }
+        let headers = match parser.await {
+            Ok(Ok(headers)) => headers,
+            Ok(Err(error)) => {
+                drop(tx);
+                return self
+                    .fail(
+                        actor,
+                        organization_id,
+                        import_job_id,
+                        "IMPORT_PARSE_FAILED",
+                        &error.to_string(),
+                        false,
+                    )
+                    .await;
+            }
+            Err(error) => {
+                return Err(AppError::Storage(format!("导入文件解析任务异常：{error}")));
+            }
+        };
+        if !rows.is_empty() {
+            tx.insert_import_rows(&rows).await?;
+        }
+        current.finish_scanning(headers, total_rows)?;
         tx.update_import_job(&current, job.version).await?;
         tx.commit().await?;
         Ok(current)

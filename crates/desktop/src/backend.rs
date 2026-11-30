@@ -27,7 +27,8 @@ use cablepilot_core::domain::invoice::{
     ExternalInvoiceEventKind, InvoiceHandoffOutcome, InvoiceRequestKind, InvoiceRequestSourceType,
 };
 use cablepilot_core::domain::location::{
-    ReelLocationMove, WarehouseLocation, WarehouseLocationId, WarehouseRack,
+    ReelLocationMove, WarehouseLocation, WarehouseLocationId, WarehouseRack, WarehouseZone,
+    WarehouseZoneId, WarehouseZoneTree, WarehouseZoneType,
 };
 use cablepilot_core::domain::master::{Company, Sku, SkuStatus, UpdateSkuCommand, Warehouse};
 use cablepilot_core::domain::opening_stock::OpeningStockBatch;
@@ -65,7 +66,8 @@ use cablepilot_core::services::invoice::{
 };
 use cablepilot_core::services::location::{
     CreateReelLocationMoveCommand, CreateWarehouseLocationCommand, CreateWarehouseRackCommand,
-    PostReelLocationMoveCommand, ReelLocationMoveResult,
+    CreateWarehouseZoneCommand, PostReelLocationMoveCommand, ReelLocationMoveResult,
+    SetWarehouseZoneStatusCommand, UpdateWarehouseZoneCommand,
 };
 use cablepilot_core::services::opening_stock::{
     CreateOpeningStockCommand, OpeningStockService, OpeningStockState,
@@ -73,6 +75,9 @@ use cablepilot_core::services::opening_stock::{
 };
 use cablepilot_core::services::printing::{PreparePrintCommand, PrintService};
 use cablepilot_core::services::purchase::PurchaseReturnPostResult;
+use cablepilot_core::services::reel_asset::{
+    CreateReelAssetCommand, ReelAssetTransitionCommand, UpdateCompanySettingsCommand,
+};
 use cablepilot_core::services::shipment::{
     ConfirmSignoffCommand, CreateShipmentCommand, CreateSignoffCommand, LinkEvidenceCommand,
     NewSignoffLine, OpenExceptionCommand, RecordTrackingEventCommand, ResolveExceptionCommand,
@@ -84,6 +89,9 @@ use cablepilot_core::services::stock_policy::{
 use cablepilot_core::services::{FulfillmentService, QuoteService, SalesService};
 
 use cablepilot_core::domain::reel::{CableReel, QualityStatus, ReelStatus};
+use cablepilot_core::domain::reel_asset::{
+    CompanySettings, ReelAssetAction, ReelAssetState, ReelAssetStatus,
+};
 use cablepilot_core::repository::AuditEvent;
 use cablepilot_core::repository::Database as _;
 use cablepilot_core::repository::ReelEvent;
@@ -107,7 +115,8 @@ use cablepilot_core::services::inventory::{
 };
 use cablepilot_core::services::{
     AttachmentService, BackgroundService, FinanceService, ImportService, InventoryService,
-    InvoiceService, PartnerService, PurchaseService, QualityService, SetupService, ShipmentService,
+    InvoiceService, PartnerService, PurchaseService, QualityService, ReelAssetService,
+    SetupService, ShipmentService,
 };
 use cablepilot_core::AppError;
 use cablepilot_storage::{FileSystemAttachmentStore, SqliteDatabase};
@@ -122,6 +131,7 @@ pub struct WorkspaceAccess {
     pub display_name: String,
     pub permissions: Vec<String>,
     pub unavailable_modules: Vec<String>,
+    pub reel_asset_amounts_redacted: bool,
 }
 
 impl WorkspaceAccess {
@@ -130,6 +140,7 @@ impl WorkspaceAccess {
             display_name: crate::config::current_solo_operator().display_name().into(),
             permissions: permission::ALL.iter().map(|p| p.to_string()).collect(),
             unavailable_modules: Vec::new(),
+            reel_asset_amounts_redacted: false,
         }
     }
 
@@ -142,6 +153,14 @@ impl WorkspaceAccess {
             self.unavailable_modules.push(module.to_string());
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ReelAssetPartnerOption {
+    pub id: Uuid,
+    pub partner_code: String,
+    pub display_name: String,
+    pub status: PartnerStatus,
 }
 
 /// 打开工作台需要的一次性数据。
@@ -163,10 +182,15 @@ pub struct WorkspaceData {
     pub shipments: Vec<ShipmentState>,
     pub order_reservations: Vec<StockReservation>,
     pub transfer_orders: Vec<TransferOrderResult>,
-    /// 当前组织可见的货架、库位与同仓盘号移库单。
+    /// 当前组织可见的区域、货架、库位与同仓盘号移库单。
+    pub warehouse_zones: Vec<WarehouseZoneTree>,
     pub warehouse_racks: Vec<WarehouseRack>,
     pub warehouse_locations: Vec<WarehouseLocation>,
     pub reel_location_moves: Vec<ReelLocationMove>,
+    /// 企业盘具借还开关与当前组织可见的资产投影。
+    pub reel_asset_settings: CompanySettings,
+    pub reel_assets: Vec<ReelAssetState>,
+    pub reel_asset_partner_options: Vec<ReelAssetPartnerOption>,
     pub finance_documents: Vec<FinanceDocument>,
     pub finance_payments: Vec<(FinancePayment, Vec<PaymentAllocation>)>,
     pub finance_aging: FinanceAgingReport,
@@ -255,6 +279,7 @@ pub struct PostReceiptResult {
 #[derive(Debug, Clone)]
 pub struct CreateQuoteInput {
     pub customer_id: Uuid,
+    pub team_id: Option<Uuid>,
     pub lines: Vec<CreateQuoteLineInput>,
     pub valid_until: Option<String>,
     pub note: Option<String>,
@@ -271,6 +296,7 @@ pub struct CreateQuoteLineInput {
 #[derive(Debug, Clone)]
 pub struct CreateSalesOrderInput {
     pub customer_id: Uuid,
+    pub team_id: Option<Uuid>,
     pub lines: Vec<CreateSalesOrderLineInput>,
     pub note: Option<String>,
 }
@@ -464,12 +490,16 @@ impl_retryable_request!(
     CreateWarehouseLocationInput,
     CreateReelLocationMoveInput,
     PostReelLocationMoveInput,
+    UpdateReelAssetSettingsInput,
+    CreateReelAssetInput,
+    TransitionReelAssetInput,
     SubmitQualityInput,
     DecideQualityInput,
     PostPurchaseReturnInput,
     PostSalesReturnInput,
     RecordPaymentInput,
     ReversePaymentInput,
+    VoidFinanceDocumentInput,
     SetSkuStatusInput,
     UpdateSkuInput,
     UploadAttachmentInput,
@@ -570,10 +600,39 @@ pub struct CloseTransferInput {
     pub idempotency_key: String,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct CreateWarehouseZoneInput {
+    pub warehouse_id: Uuid,
+    pub code: String,
+    pub name: String,
+    pub zone_type: WarehouseZoneType,
+    pub idempotency_key: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct UpdateWarehouseZoneInput {
+    pub warehouse_id: Uuid,
+    pub zone_id: WarehouseZoneId,
+    pub name: String,
+    pub zone_type: WarehouseZoneType,
+    pub expected_version: i64,
+    pub idempotency_key: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SetWarehouseZoneStatusInput {
+    pub warehouse_id: Uuid,
+    pub zone_id: WarehouseZoneId,
+    pub is_active: bool,
+    pub expected_version: i64,
+    pub idempotency_key: String,
+}
+
 /// 新建货架；身份、组织和仓库由后端补齐/校验。
 #[derive(Debug, Clone, PartialEq)]
 pub struct CreateWarehouseRackInput {
     pub warehouse_id: Uuid,
+    pub zone_id: WarehouseZoneId,
     pub code: String,
     pub name: String,
     pub idempotency_key: String,
@@ -611,6 +670,35 @@ pub struct PostReelLocationMoveInput {
     pub move_id: Uuid,
     pub expected_document_version: i64,
     pub expected_reel_version: i64,
+    pub idempotency_key: String,
+}
+
+/// 盘具借还开关；仅管理员可修改，版本用于并发保护。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateReelAssetSettingsInput {
+    pub reel_asset_lending: bool,
+    pub expected_version: i64,
+    pub idempotency_key: String,
+}
+
+/// 新建可复用盘具；身份、组织和幂等键由后端补齐/保留。
+#[derive(Debug, Clone, PartialEq)]
+pub struct CreateReelAssetInput {
+    pub asset_code: String,
+    pub specification: Option<String>,
+    pub owner_partner_id: Option<Uuid>,
+    pub deposit_amount: Decimal,
+    pub idempotency_key: String,
+}
+
+/// 按资产当前版本执行借出、归还、遗失或报废。
+#[derive(Debug, Clone, PartialEq)]
+pub struct TransitionReelAssetInput {
+    pub asset_id: Uuid,
+    pub action: ReelAssetAction,
+    pub partner_id: Option<Uuid>,
+    pub reason: Option<String>,
+    pub expected_version: i64,
     pub idempotency_key: String,
 }
 
@@ -862,6 +950,14 @@ pub struct RecordPaymentInput {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ReversePaymentInput {
     pub payment_id: Uuid,
+    pub reason: String,
+    pub idempotency_key: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct VoidFinanceDocumentInput {
+    pub document_id: Uuid,
+    pub expected_version: i64,
     pub reason: String,
     pub idempotency_key: String,
 }
@@ -1307,7 +1403,23 @@ pub trait WorkspaceBackend: Send + Sync {
         input: CloseTransferInput,
     ) -> Result<TransferOrderResult, AppError>;
 
-    /// 货架 / 库位与同仓盘号移库。读权限为 inventory.view，写权限为 inventory.adjust。
+    /// 区域 / 货架 / 库位与同仓盘号移库。读权限为 inventory.view，写权限为 inventory.adjust。
+    async fn list_warehouse_zones(
+        &self,
+        warehouse_id: Uuid,
+    ) -> Result<Vec<WarehouseZoneTree>, AppError>;
+    async fn create_warehouse_zone(
+        &self,
+        input: CreateWarehouseZoneInput,
+    ) -> Result<WarehouseZone, AppError>;
+    async fn update_warehouse_zone(
+        &self,
+        input: UpdateWarehouseZoneInput,
+    ) -> Result<WarehouseZone, AppError>;
+    async fn set_warehouse_zone_status(
+        &self,
+        input: SetWarehouseZoneStatusInput,
+    ) -> Result<WarehouseZone, AppError>;
     async fn list_warehouse_racks(
         &self,
         warehouse_id: Uuid,
@@ -1334,6 +1446,23 @@ pub trait WorkspaceBackend: Send + Sync {
         &self,
         input: PostReelLocationMoveInput,
     ) -> Result<ReelLocationMoveResult, AppError>;
+
+    /// 盘具资产与押金。读取 inventory.view，设置更新 admin.manage，写入 inventory.adjust。
+    async fn get_reel_asset_settings(&self) -> Result<CompanySettings, AppError>;
+    async fn update_reel_asset_settings(
+        &self,
+        input: UpdateReelAssetSettingsInput,
+    ) -> Result<CompanySettings, AppError>;
+    async fn list_reel_assets(&self) -> Result<Vec<ReelAssetState>, AppError>;
+    async fn get_reel_asset(&self, asset_id: Uuid) -> Result<ReelAssetState, AppError>;
+    async fn create_reel_asset(
+        &self,
+        input: CreateReelAssetInput,
+    ) -> Result<ReelAssetState, AppError>;
+    async fn transition_reel_asset(
+        &self,
+        input: TransitionReelAssetInput,
+    ) -> Result<ReelAssetState, AppError>;
 
     /// 查询真实销售订单的预留明细。
     async fn list_order_reservations(
@@ -1699,6 +1828,11 @@ pub trait WorkspaceBackend: Send + Sync {
         input: ReversePaymentInput,
     ) -> Result<FinancePaymentResult, AppError>;
 
+    async fn void_finance_document(
+        &self,
+        input: VoidFinanceDocumentInput,
+    ) -> Result<FinanceDocument, AppError>;
+
     /// 登记收款 / 付款并核销。返回 (流水, 更新后的单据)。
     async fn record_payment(
         &self,
@@ -1934,6 +2068,7 @@ pub struct SoloBackend {
     attachments: AttachmentService,
     imports: ImportService,
     opening_stock: OpeningStockService,
+    reel_assets: ReelAssetService,
     stock_planning: StockPlanningService,
     background: BackgroundService,
     worker_shutdown: Arc<std::sync::atomic::AtomicBool>,
@@ -1965,7 +2100,7 @@ impl SoloBackend {
             None => {
                 return Err(AppError::Validation(
                     "账套里没有仓库，无法打开工作台".into(),
-                ))
+                ));
             }
         };
         let inventory = InventoryService::new(db.clone());
@@ -2009,6 +2144,7 @@ impl SoloBackend {
             attachments: AttachmentService::new(db.clone(), Arc::new(attachment_store)),
             imports: ImportService::new(db.clone()),
             opening_stock: OpeningStockService::new(db.clone()),
+            reel_assets: ReelAssetService::new(db.clone()),
             stock_planning: StockPlanningService::new(db.clone()),
             background,
             worker_shutdown,
@@ -2041,6 +2177,7 @@ impl SoloBackend {
                 .map(|item| item.to_string())
                 .collect(),
             authorization: cablepilot_core::domain::identity::AuthorizationPolicy::unrestricted(),
+            team_ids: Vec::new(),
         };
         Ok((company, actor))
     }
@@ -2091,6 +2228,49 @@ impl SoloBackend {
             )));
         }
         Ok((company, actor))
+    }
+
+    async fn reel_asset_scope(
+        &self,
+        write: bool,
+    ) -> Result<(cablepilot_core::domain::master::Company, AuthContext), AppError> {
+        let (company, actor) = self.attachment_context().await?;
+        actor.require(if write {
+            permission::INVENTORY_ADJUST
+        } else {
+            permission::INVENTORY_VIEW
+        })?;
+        if !actor.allows_organization("reel_asset", company.organization_id) {
+            return Err(AppError::Forbidden("reel_asset".into()));
+        }
+        Ok((company, actor))
+    }
+
+    fn require_reel_asset_object(
+        company: &cablepilot_core::domain::master::Company,
+        actor: &AuthContext,
+        asset_id: Uuid,
+        write: bool,
+    ) -> Result<(), AppError> {
+        let allowed = if write {
+            actor.allows_write_object("reel_asset", company.organization_id, None, None, asset_id)
+        } else {
+            actor.allows_object(
+                "reel_asset",
+                company.organization_id,
+                None,
+                None,
+                &[],
+                asset_id,
+            )
+        };
+        if allowed {
+            Ok(())
+        } else {
+            Err(AppError::Forbidden(format!(
+                "当前授权范围不含盘具资产 {asset_id}"
+            )))
+        }
     }
 
     async fn stock_read_scope(
@@ -2181,6 +2361,35 @@ impl SoloBackend {
             }
         }
         Ok(())
+    }
+
+    async fn scoped_zone(
+        &self,
+        company: &cablepilot_core::domain::master::Company,
+        actor: &AuthContext,
+        warehouse_id: Uuid,
+        zone_id: WarehouseZoneId,
+    ) -> Result<WarehouseZone, AppError> {
+        let zone = self
+            .db
+            .list_warehouse_zones(company.tenant_id, company.organization_id, warehouse_id)
+            .await?
+            .into_iter()
+            .find(|zone| zone.id == zone_id)
+            .ok_or_else(|| AppError::NotFound(format!("区域 {zone_id}")))?;
+        if !actor.allows_object(
+            "warehouse",
+            company.organization_id,
+            Some(warehouse_id),
+            None,
+            &[],
+            zone.id,
+        ) {
+            return Err(AppError::Forbidden(format!(
+                "当前授权范围不含区域对象 {zone_id}"
+            )));
+        }
+        Ok(zone)
     }
 
     async fn scoped_rack(
@@ -2415,9 +2624,19 @@ impl WorkspaceBackend for SoloBackend {
             .inventory
             .list_transfer_orders(company.tenant_id, company.organization_id)
             .await?;
+        let mut warehouse_zones = Vec::new();
         let mut warehouse_racks = Vec::new();
         let mut warehouse_locations = Vec::new();
         for warehouse in &warehouses {
+            warehouse_zones.extend(
+                self.inventory
+                    .list_warehouse_zone_trees(
+                        company.tenant_id,
+                        company.organization_id,
+                        warehouse.id,
+                    )
+                    .await?,
+            );
             warehouse_racks.extend(
                 self.db
                     .list_warehouse_racks(company.tenant_id, company.organization_id, warehouse.id)
@@ -2437,8 +2656,19 @@ impl WorkspaceBackend for SoloBackend {
             .inventory
             .list_reel_location_moves(company.tenant_id, company.organization_id)
             .await?;
+        let reel_asset_settings = self.reel_assets.settings(company.tenant_id).await?;
+        let mut reel_assets = self
+            .reel_assets
+            .list(company.tenant_id, company.organization_id)
+            .await?;
+        if !reel_asset_settings.reel_asset_lending {
+            reel_assets.retain(|state| state.asset.status == ReelAssetStatus::Lent);
+        }
         let mut access = WorkspaceAccess::solo();
         access.display_name = self.operator.display_name().to_string();
+        if !reel_asset_settings.reel_asset_lending && reel_assets.is_empty() {
+            access.mark_unavailable("reel_assets");
+        }
         Ok(WorkspaceData {
             access,
             company,
@@ -2455,9 +2685,21 @@ impl WorkspaceBackend for SoloBackend {
             shipments,
             order_reservations,
             transfer_orders,
+            warehouse_zones,
             warehouse_racks,
             warehouse_locations,
             reel_location_moves,
+            reel_asset_settings,
+            reel_assets,
+            reel_asset_partner_options: partners
+                .iter()
+                .map(|partner| ReelAssetPartnerOption {
+                    id: partner.id,
+                    partner_code: partner.partner_code.clone(),
+                    display_name: partner.display_name.clone(),
+                    status: partner.status,
+                })
+                .collect(),
             finance_documents,
             finance_payments,
             finance_aging,
@@ -3091,6 +3333,99 @@ impl WorkspaceBackend for SoloBackend {
             .await
     }
 
+    async fn list_warehouse_zones(
+        &self,
+        warehouse_id: Uuid,
+    ) -> Result<Vec<WarehouseZoneTree>, AppError> {
+        let (company, actor) = self.location_scope(false, warehouse_id).await?;
+        let allows = |id: Uuid| {
+            actor.allows_object(
+                "warehouse",
+                company.organization_id,
+                Some(warehouse_id),
+                None,
+                &[],
+                id,
+            )
+        };
+        Ok(self
+            .inventory
+            .list_warehouse_zone_trees(company.tenant_id, company.organization_id, warehouse_id)
+            .await?
+            .into_iter()
+            .filter(|tree| allows(tree.zone.id))
+            .map(|mut tree| {
+                tree.racks.retain(|rack| allows(rack.rack.id));
+                for rack in &mut tree.racks {
+                    rack.locations.retain(|location| allows(location.id));
+                }
+                tree
+            })
+            .collect())
+    }
+
+    async fn create_warehouse_zone(
+        &self,
+        input: CreateWarehouseZoneInput,
+    ) -> Result<WarehouseZone, AppError> {
+        let (company, _) = self.location_scope(true, input.warehouse_id).await?;
+        self.inventory
+            .create_warehouse_zone(CreateWarehouseZoneCommand {
+                tenant_id: company.tenant_id,
+                organization_id: company.organization_id,
+                warehouse_id: input.warehouse_id,
+                code: input.code,
+                name: input.name,
+                zone_type: input.zone_type,
+                idempotency_key: input.idempotency_key,
+                actor_user_id: Some(self.local_user_id()),
+            })
+            .await
+    }
+
+    async fn update_warehouse_zone(
+        &self,
+        input: UpdateWarehouseZoneInput,
+    ) -> Result<WarehouseZone, AppError> {
+        let (company, actor) = self.location_scope(true, input.warehouse_id).await?;
+        self.scoped_zone(&company, &actor, input.warehouse_id, input.zone_id)
+            .await?;
+        self.inventory
+            .update_warehouse_zone(UpdateWarehouseZoneCommand {
+                tenant_id: company.tenant_id,
+                organization_id: company.organization_id,
+                warehouse_id: input.warehouse_id,
+                zone_id: input.zone_id,
+                name: input.name,
+                zone_type: input.zone_type,
+                expected_version: input.expected_version,
+                idempotency_key: input.idempotency_key,
+                actor_user_id: Some(self.local_user_id()),
+            })
+            .await
+    }
+
+    async fn set_warehouse_zone_status(
+        &self,
+        input: SetWarehouseZoneStatusInput,
+    ) -> Result<WarehouseZone, AppError> {
+        let (company, actor) = self.location_scope(true, input.warehouse_id).await?;
+        self.scoped_zone(&company, &actor, input.warehouse_id, input.zone_id)
+            .await?;
+        self.inventory
+            .set_warehouse_zone_status(SetWarehouseZoneStatusCommand {
+                tenant_id: company.tenant_id,
+                organization_id: company.organization_id,
+                warehouse_id: input.warehouse_id,
+                zone_id: input.zone_id,
+                is_active: input.is_active,
+                expected_version: input.expected_version,
+                idempotency_key: input.idempotency_key,
+                actor_user_id: Some(self.local_user_id()),
+            })
+            .await
+    }
+
     async fn list_warehouse_racks(
         &self,
         warehouse_id: Uuid,
@@ -3118,12 +3453,15 @@ impl WorkspaceBackend for SoloBackend {
         &self,
         input: CreateWarehouseRackInput,
     ) -> Result<WarehouseRack, AppError> {
-        let (company, _) = self.location_scope(true, input.warehouse_id).await?;
+        let (company, actor) = self.location_scope(true, input.warehouse_id).await?;
+        self.scoped_zone(&company, &actor, input.warehouse_id, input.zone_id)
+            .await?;
         self.inventory
             .create_warehouse_rack(CreateWarehouseRackCommand {
                 tenant_id: company.tenant_id,
                 organization_id: company.organization_id,
                 warehouse_id: input.warehouse_id,
+                zone_id: input.zone_id,
                 code: input.code,
                 name: input.name,
                 idempotency_key: input.idempotency_key,
@@ -3263,6 +3601,122 @@ impl WorkspaceBackend for SoloBackend {
                 expected_document_version: input.expected_document_version,
                 expected_reel_version: input.expected_reel_version,
                 posted_by: self.local_user_id(),
+                idempotency_key: input.idempotency_key,
+            })
+            .await
+    }
+
+    async fn get_reel_asset_settings(&self) -> Result<CompanySettings, AppError> {
+        let company = self
+            .setup
+            .company()
+            .await?
+            .ok_or_else(|| AppError::NotFound("企业账套".into()))?;
+        self.reel_asset_scope(false).await?;
+        self.reel_assets.settings(company.tenant_id).await
+    }
+
+    async fn update_reel_asset_settings(
+        &self,
+        input: UpdateReelAssetSettingsInput,
+    ) -> Result<CompanySettings, AppError> {
+        let (company, actor) = self.attachment_context().await?;
+        actor.require(permission::ADMIN_MANAGE)?;
+        self.reel_assets
+            .update_settings(UpdateCompanySettingsCommand {
+                tenant_id: company.tenant_id,
+                actor_user_id: actor.user_id,
+                reel_asset_lending: input.reel_asset_lending,
+                expected_version: input.expected_version,
+                idempotency_key: input.idempotency_key,
+            })
+            .await
+    }
+
+    async fn list_reel_assets(&self) -> Result<Vec<ReelAssetState>, AppError> {
+        let (company, actor) = self.reel_asset_scope(false).await?;
+        let mut visible = Vec::new();
+        for state in self
+            .reel_assets
+            .list(company.tenant_id, company.organization_id)
+            .await?
+        {
+            if Self::require_reel_asset_object(&company, &actor, state.asset.id, false).is_ok() {
+                visible.push(state);
+            }
+        }
+        Ok(visible)
+    }
+
+    async fn get_reel_asset(&self, asset_id: Uuid) -> Result<ReelAssetState, AppError> {
+        let (company, actor) = self.reel_asset_scope(false).await?;
+        Self::require_reel_asset_object(&company, &actor, asset_id, false)?;
+        self.reel_assets
+            .get(company.tenant_id, company.organization_id, asset_id)
+            .await
+    }
+
+    async fn create_reel_asset(
+        &self,
+        input: CreateReelAssetInput,
+    ) -> Result<ReelAssetState, AppError> {
+        let (company, actor) = self.reel_asset_scope(true).await?;
+        if let Some(partner_id) = input.owner_partner_id {
+            if !actor.allows_write_object(
+                "partner",
+                company.organization_id,
+                None,
+                None,
+                partner_id,
+            ) {
+                return Err(AppError::Forbidden(format!(
+                    "当前授权范围不含往来单位 {partner_id}"
+                )));
+            }
+        }
+        self.reel_assets
+            .create(CreateReelAssetCommand {
+                tenant_id: company.tenant_id,
+                organization_id: company.organization_id,
+                actor_user_id: actor.user_id,
+                asset_code: input.asset_code,
+                specification: input.specification,
+                owner_partner_id: input.owner_partner_id,
+                deposit_amount: input.deposit_amount,
+                idempotency_key: input.idempotency_key,
+            })
+            .await
+    }
+
+    async fn transition_reel_asset(
+        &self,
+        input: TransitionReelAssetInput,
+    ) -> Result<ReelAssetState, AppError> {
+        let (company, actor) = self.reel_asset_scope(true).await?;
+        Self::require_reel_asset_object(&company, &actor, input.asset_id, true)?;
+        if let Some(partner_id) = input.partner_id {
+            if !actor.allows_write_object(
+                "partner",
+                company.organization_id,
+                None,
+                None,
+                partner_id,
+            ) {
+                return Err(AppError::Forbidden(format!(
+                    "当前授权范围不含往来单位 {partner_id}"
+                )));
+            }
+        }
+        self.reel_assets
+            .transition(ReelAssetTransitionCommand {
+                tenant_id: company.tenant_id,
+                organization_id: company.organization_id,
+                actor_user_id: actor.user_id,
+                asset_id: input.asset_id,
+                action: input.action,
+                partner_id: input.partner_id,
+                reason: input.reason,
+                expected_version: input.expected_version,
                 idempotency_key: input.idempotency_key,
             })
             .await
@@ -3852,6 +4306,28 @@ impl WorkspaceBackend for SoloBackend {
             .await
     }
 
+    async fn void_finance_document(
+        &self,
+        input: VoidFinanceDocumentInput,
+    ) -> Result<FinanceDocument, AppError> {
+        let company = self
+            .setup
+            .company()
+            .await?
+            .ok_or_else(|| AppError::NotFound("企业账套".into()))?;
+        self.finance
+            .void_document(
+                company.tenant_id,
+                company.organization_id,
+                input.document_id,
+                self.local_user_id(),
+                input.expected_version,
+                &input.reason,
+                &input.idempotency_key,
+            )
+            .await
+    }
+
     async fn list_quotes(&self) -> Result<Vec<(SalesQuote, Vec<SalesQuoteLine>)>, AppError> {
         let company = self
             .setup
@@ -3880,7 +4356,7 @@ impl WorkspaceBackend for SoloBackend {
             })
             .collect();
         self.quotes
-            .create_quote(
+            .create_quote_with_actor(
                 company.tenant_id,
                 company.organization_id,
                 input.customer_id,
@@ -3888,6 +4364,8 @@ impl WorkspaceBackend for SoloBackend {
                 lines,
                 input.valid_until,
                 input.note,
+                Some(self.local_user_id()),
+                input.team_id,
             )
             .await
     }
@@ -4033,13 +4511,15 @@ impl WorkspaceBackend for SoloBackend {
             })
             .collect();
         self.sales
-            .create_order(
+            .create_order_with_actor(
                 company.tenant_id,
                 company.organization_id,
                 input.customer_id,
                 self.warehouse.id,
                 lines,
                 input.note,
+                Some(self.local_user_id()),
+                input.team_id,
             )
             .await
     }
@@ -5739,6 +6219,12 @@ struct CurrentIdentity {
     user_id: Uuid,
     display_name: String,
     permissions: Vec<String>,
+    #[serde(default = "reel_asset_amounts_redacted_by_default")]
+    reel_asset_amounts_redacted: bool,
+}
+
+fn reel_asset_amounts_redacted_by_default() -> bool {
+    true
 }
 
 impl BusinessBackend {
@@ -5887,6 +6373,21 @@ impl BusinessBackend {
             .await
     }
 
+    async fn put_json_with_key<B: serde::Serialize, T: serde::de::DeserializeOwned>(
+        &self,
+        path: &str,
+        body: &B,
+        idempotency_key: &str,
+    ) -> Result<T, AppError> {
+        self.request_json_with_key(
+            reqwest::Method::PUT,
+            path,
+            Some(body),
+            Some(idempotency_key),
+        )
+        .await
+    }
+
     /// 部分更新请求。
     async fn patch_json<B: serde::Serialize, T: serde::de::DeserializeOwned>(
         &self,
@@ -5991,6 +6492,11 @@ const PERMISSION_REDACTED_NUMERIC_FIELDS: &[&str] = &[
     "receivable_total",
     "payable_total",
     "overdue_total",
+    "deposit_amount",
+    "balance",
+    "received_total",
+    "refunded_total",
+    "forfeited_total",
 ];
 
 fn restore_permission_redacted_numeric_fields(value: &mut serde_json::Value) {
@@ -6055,14 +6561,20 @@ async fn ensure_success(response: reqwest::Response) -> Result<reqwest::Response
                 .map(str::to_string)
         })
         .unwrap_or_else(|| format!("服务器返回 {status}"));
-    Err(match status.as_u16() {
+    Err(map_http_error(status, detail))
+}
+
+/// 4xx（包括 400/413）都是确定结果；只有 5xx 可能已经提交，需由调用方保留请求重试。
+fn map_http_error(status: reqwest::StatusCode, detail: String) -> AppError {
+    match status.as_u16() {
         404 => AppError::NotFound(detail),
         409 => AppError::Conflict(detail),
         401 => AppError::Validation(format!("登录已失效：{detail}")),
         403 => AppError::Forbidden(detail),
+        _ if status.is_server_error() => AppError::Storage(detail),
         422 => AppError::Validation(detail),
-        _ => AppError::Storage(detail),
-    })
+        _ => AppError::Validation(detail),
+    }
 }
 
 /// 规范标准 base64（字母表、padding、pad bit 均与服务端严格解码器一致）。
@@ -6101,9 +6613,13 @@ mod wire {
         ExternalInvoiceEventKind, InvoiceHandoffOutcome, InvoiceRequestKind,
         InvoiceRequestSourceType,
     };
-    use cablepilot_core::domain::location::WarehouseLocationId;
+    use cablepilot_core::domain::location::{
+        WarehouseLocationId, WarehouseZoneId, WarehouseZoneType,
+    };
+    use cablepilot_core::domain::partner::PartnerStatus;
     use cablepilot_core::domain::quantity::Money;
     use cablepilot_core::domain::reel::QualityStatus;
+    use cablepilot_core::domain::reel_asset::ReelAssetAction;
     use cablepilot_core::domain::shipment::{DeliveryExceptionType, ShipmentStatus};
     use serde::{Deserialize, Serialize};
     use time::OffsetDateTime;
@@ -6357,7 +6873,28 @@ mod wire {
     }
 
     #[derive(Serialize)]
+    pub struct CreateWarehouseZone {
+        pub code: String,
+        pub name: String,
+        pub zone_type: WarehouseZoneType,
+    }
+
+    #[derive(Serialize)]
+    pub struct UpdateWarehouseZone {
+        pub name: String,
+        pub zone_type: WarehouseZoneType,
+        pub expected_version: i64,
+    }
+
+    #[derive(Serialize)]
+    pub struct SetWarehouseZoneStatus {
+        pub is_active: bool,
+        pub expected_version: i64,
+    }
+
+    #[derive(Serialize)]
     pub struct CreateWarehouseRack {
+        pub zone_id: WarehouseZoneId,
         pub code: String,
         pub name: String,
     }
@@ -6387,6 +6924,28 @@ mod wire {
     pub struct PostReelLocationMove {
         pub expected_document_version: i64,
         pub expected_reel_version: i64,
+    }
+
+    #[derive(Serialize)]
+    pub struct UpdateReelAssetSettings {
+        pub reel_asset_lending: bool,
+        pub expected_version: i64,
+    }
+
+    #[derive(Serialize)]
+    pub struct CreateReelAsset {
+        pub asset_code: String,
+        pub specification: Option<String>,
+        pub owner_partner_id: Option<Uuid>,
+        pub deposit_amount: Decimal,
+    }
+
+    #[derive(Serialize)]
+    pub struct TransitionReelAsset {
+        pub action: ReelAssetAction,
+        pub partner_id: Option<Uuid>,
+        pub reason: Option<String>,
+        pub expected_version: i64,
     }
 
     // ---------- 安全库存 API 请求体（身份与幂等键由 HTTP helper 注入） ----------
@@ -6511,6 +7070,7 @@ mod wire {
     pub struct CreateQuote {
         pub customer_id: Uuid,
         pub warehouse_id: Uuid,
+        pub team_id: Option<Uuid>,
         pub valid_until: Option<String>,
         pub note: Option<String>,
         pub lines: Vec<CreateQuoteLine>,
@@ -6527,6 +7087,7 @@ mod wire {
     pub struct CreateSalesOrder {
         pub customer_id: Uuid,
         pub warehouse_id: Uuid,
+        pub team_id: Option<Uuid>,
         pub note: Option<String>,
         pub lines: Vec<CreateSalesOrderLine>,
     }
@@ -6670,6 +7231,7 @@ impl WorkspaceBackend for BusinessBackend {
             display_name: identity.display_name,
             permissions: identity.permissions,
             unavailable_modules: Vec::new(),
+            reel_asset_amounts_redacted: identity.reel_asset_amounts_redacted,
         };
         let warehouses: Vec<Warehouse> = self
             .optional_list("/api/v1/warehouses", "warehouses", &mut access)
@@ -6747,9 +7309,15 @@ impl WorkspaceBackend for BusinessBackend {
         let transfer_orders: Vec<TransferOrderResult> = self
             .optional_list("/api/v1/transfers", "transfers", &mut access)
             .await?;
+        let mut warehouse_zones = Vec::new();
         let mut warehouse_racks = Vec::new();
         let mut warehouse_locations = Vec::new();
         for warehouse in &warehouses {
+            match self.list_warehouse_zones(warehouse.id).await {
+                Ok(mut zones) => warehouse_zones.append(&mut zones),
+                Err(AppError::Forbidden(_)) => access.mark_unavailable("reels"),
+                Err(error) => return Err(error),
+            }
             match self.list_warehouse_racks(warehouse.id).await {
                 Ok(mut racks) => warehouse_racks.append(&mut racks),
                 Err(AppError::Forbidden(_)) => access.mark_unavailable("reels"),
@@ -6764,6 +7332,36 @@ impl WorkspaceBackend for BusinessBackend {
         let reel_location_moves: Vec<ReelLocationMove> = self
             .optional_list("/api/v1/reel-location-moves", "reels", &mut access)
             .await?;
+        let reel_asset_settings = match self.get_reel_asset_settings().await {
+            Ok(settings) => settings,
+            Err(AppError::Forbidden(_)) => {
+                access.mark_unavailable("reel_assets");
+                CompanySettings::disabled(company.tenant_id)
+            }
+            Err(error) => return Err(error),
+        };
+        let mut reel_assets = match self.list_reel_assets().await {
+            Ok(assets) => assets,
+            Err(AppError::Forbidden(_)) => {
+                access.mark_unavailable("reel_assets");
+                Vec::new()
+            }
+            Err(error) => return Err(error),
+        };
+        let reel_asset_partner_options = match self
+            .get_json::<Vec<ReelAssetPartnerOption>>("/api/v1/reel-assets/partner-options")
+            .await
+        {
+            Ok(partners) => partners,
+            Err(AppError::Forbidden(_)) => Vec::new(),
+            Err(error) => return Err(error),
+        };
+        if !reel_asset_settings.reel_asset_lending {
+            reel_assets.retain(|state| state.asset.status == ReelAssetStatus::Lent);
+            if reel_assets.is_empty() {
+                access.mark_unavailable("reel_assets");
+            }
+        }
         let mut order_reservations = Vec::new();
         for (order, _) in &sales_orders {
             match self.list_order_reservations(order.id).await {
@@ -6790,9 +7388,13 @@ impl WorkspaceBackend for BusinessBackend {
             shipments,
             order_reservations,
             transfer_orders,
+            warehouse_zones,
             warehouse_racks,
             warehouse_locations,
             reel_location_moves,
+            reel_asset_settings,
+            reel_assets,
+            reel_asset_partner_options,
             finance_documents,
             finance_payments,
             finance_aging,
@@ -7195,6 +7797,67 @@ impl WorkspaceBackend for BusinessBackend {
         .await
     }
 
+    async fn list_warehouse_zones(
+        &self,
+        warehouse_id: Uuid,
+    ) -> Result<Vec<WarehouseZoneTree>, AppError> {
+        self.get_json(&format!("/api/v1/warehouses/{warehouse_id}/zones"))
+            .await
+    }
+
+    async fn create_warehouse_zone(
+        &self,
+        input: CreateWarehouseZoneInput,
+    ) -> Result<WarehouseZone, AppError> {
+        self.post_json_with_key(
+            &format!("/api/v1/warehouses/{}/zones", input.warehouse_id),
+            &wire::CreateWarehouseZone {
+                code: input.code,
+                name: input.name,
+                zone_type: input.zone_type,
+            },
+            &input.idempotency_key,
+        )
+        .await
+    }
+
+    async fn update_warehouse_zone(
+        &self,
+        input: UpdateWarehouseZoneInput,
+    ) -> Result<WarehouseZone, AppError> {
+        self.patch_json_with_key(
+            &format!(
+                "/api/v1/warehouses/{}/zones/{}",
+                input.warehouse_id, input.zone_id
+            ),
+            &wire::UpdateWarehouseZone {
+                name: input.name,
+                zone_type: input.zone_type,
+                expected_version: input.expected_version,
+            },
+            &input.idempotency_key,
+        )
+        .await
+    }
+
+    async fn set_warehouse_zone_status(
+        &self,
+        input: SetWarehouseZoneStatusInput,
+    ) -> Result<WarehouseZone, AppError> {
+        self.post_json_with_key(
+            &format!(
+                "/api/v1/warehouses/{}/zones/{}/status",
+                input.warehouse_id, input.zone_id
+            ),
+            &wire::SetWarehouseZoneStatus {
+                is_active: input.is_active,
+                expected_version: input.expected_version,
+            },
+            &input.idempotency_key,
+        )
+        .await
+    }
+
     async fn list_warehouse_racks(
         &self,
         warehouse_id: Uuid,
@@ -7210,6 +7873,7 @@ impl WorkspaceBackend for BusinessBackend {
         self.post_json_with_key(
             &format!("/api/v1/warehouses/{}/racks", input.warehouse_id),
             &wire::CreateWarehouseRack {
+                zone_id: input.zone_id,
                 code: input.code,
                 name: input.name,
             },
@@ -7283,6 +7947,68 @@ impl WorkspaceBackend for BusinessBackend {
             &wire::PostReelLocationMove {
                 expected_document_version: input.expected_document_version,
                 expected_reel_version: input.expected_reel_version,
+            },
+            &input.idempotency_key,
+        )
+        .await
+    }
+
+    async fn get_reel_asset_settings(&self) -> Result<CompanySettings, AppError> {
+        self.get_json("/api/v1/reel-asset-settings").await
+    }
+
+    async fn update_reel_asset_settings(
+        &self,
+        input: UpdateReelAssetSettingsInput,
+    ) -> Result<CompanySettings, AppError> {
+        self.put_json_with_key(
+            "/api/v1/reel-asset-settings",
+            &wire::UpdateReelAssetSettings {
+                reel_asset_lending: input.reel_asset_lending,
+                expected_version: input.expected_version,
+            },
+            &input.idempotency_key,
+        )
+        .await
+    }
+
+    async fn list_reel_assets(&self) -> Result<Vec<ReelAssetState>, AppError> {
+        self.get_json("/api/v1/reel-assets").await
+    }
+
+    async fn get_reel_asset(&self, asset_id: Uuid) -> Result<ReelAssetState, AppError> {
+        self.get_json(&format!("/api/v1/reel-assets/{asset_id}"))
+            .await
+    }
+
+    async fn create_reel_asset(
+        &self,
+        input: CreateReelAssetInput,
+    ) -> Result<ReelAssetState, AppError> {
+        self.post_json_with_key(
+            "/api/v1/reel-assets",
+            &wire::CreateReelAsset {
+                asset_code: input.asset_code,
+                specification: input.specification,
+                owner_partner_id: input.owner_partner_id,
+                deposit_amount: input.deposit_amount,
+            },
+            &input.idempotency_key,
+        )
+        .await
+    }
+
+    async fn transition_reel_asset(
+        &self,
+        input: TransitionReelAssetInput,
+    ) -> Result<ReelAssetState, AppError> {
+        self.post_json_with_key(
+            &format!("/api/v1/reel-assets/{}/transitions", input.asset_id),
+            &wire::TransitionReelAsset {
+                action: input.action,
+                partner_id: input.partner_id,
+                reason: input.reason,
+                expected_version: input.expected_version,
             },
             &input.idempotency_key,
         )
@@ -7890,6 +8616,21 @@ impl WorkspaceBackend for BusinessBackend {
         .await
     }
 
+    async fn void_finance_document(
+        &self,
+        input: VoidFinanceDocumentInput,
+    ) -> Result<FinanceDocument, AppError> {
+        self.post_json_with_key(
+            &format!("/api/v1/finance/documents/{}/void", input.document_id),
+            &serde_json::json!({
+                "expected_version": input.expected_version,
+                "reason": input.reason,
+            }),
+            &input.idempotency_key,
+        )
+        .await
+    }
+
     async fn record_payment(
         &self,
         document_id: Uuid,
@@ -7941,6 +8682,7 @@ impl WorkspaceBackend for BusinessBackend {
         let body = wire::CreateQuote {
             customer_id: input.customer_id,
             warehouse_id,
+            team_id: input.team_id,
             valid_until: input.valid_until,
             note: input.note,
             lines: input
@@ -8039,6 +8781,7 @@ impl WorkspaceBackend for BusinessBackend {
         let body = wire::CreateSalesOrder {
             customer_id: input.customer_id,
             warehouse_id,
+            team_id: input.team_id,
             note: input.note,
             lines: input
                 .lines
@@ -9318,6 +10061,23 @@ mod backend_rule_tests {
         assert_eq!(replay, first_reversal);
         assert_eq!(replay.payment_id, payment_id);
         assert!(!first_reversal.idempotency_key.is_empty());
+
+        let mut void_pending = PendingWrite::<VoidFinanceDocumentInput>::default();
+        let void = || VoidFinanceDocumentInput {
+            document_id,
+            expected_version: 3,
+            reason: "重复登记".into(),
+            idempotency_key: String::new(),
+        };
+        let first_void = void_pending.prepare(void());
+        assert_eq!(void_pending.prepare(void()), first_void);
+        assert!(!first_void.idempotency_key.is_empty());
+        let mut changed_void = void();
+        changed_void.reason = "客户取消".into();
+        assert_ne!(
+            void_pending.prepare(changed_void).idempotency_key,
+            first_void.idempotency_key
+        );
     }
 
     #[test]
@@ -9371,6 +10131,30 @@ mod backend_rule_tests {
         assert!(convert.get("organization_id").is_none());
         assert!(convert.get("actor_user_id").is_none());
         assert!(convert.get("idempotency_key").is_none());
+    }
+
+    #[test]
+    fn business_http_client_errors_are_definite_and_server_errors_stay_unknown() {
+        for status in [
+            reqwest::StatusCode::BAD_REQUEST,
+            reqwest::StatusCode::PAYLOAD_TOO_LARGE,
+            reqwest::StatusCode::UNPROCESSABLE_ENTITY,
+        ] {
+            assert!(matches!(
+                map_http_error(status, "request rejected".into()),
+                AppError::Validation(_)
+            ));
+        }
+        for status in [
+            reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+            reqwest::StatusCode::BAD_GATEWAY,
+            reqwest::StatusCode::SERVICE_UNAVAILABLE,
+        ] {
+            assert!(matches!(
+                map_http_error(status, "result unknown".into()),
+                AppError::Storage(_)
+            ));
+        }
     }
 
     #[test]

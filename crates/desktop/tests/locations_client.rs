@@ -2,6 +2,7 @@
 
 use cablepilot_core::ai::AiToolRegistry;
 use cablepilot_core::domain::identity::{permission, AuthContext, NewUser};
+use cablepilot_core::domain::location::WarehouseZoneType;
 use cablepilot_core::domain::master::Sku;
 use cablepilot_core::domain::quantity::Money;
 use cablepilot_core::domain::reel::QualityStatus;
@@ -14,8 +15,8 @@ use cablepilot_core::services::{
 use cablepilot_core::AppError;
 use cablepilot_desktop::backend::{
     BusinessBackend, CreateReelLocationMoveInput, CreateWarehouseLocationInput,
-    CreateWarehouseRackInput, PostReelLocationMoveInput, ServerConfig, SoloBackend,
-    WorkspaceBackend,
+    CreateWarehouseRackInput, CreateWarehouseZoneInput, PostReelLocationMoveInput, ServerConfig,
+    SoloBackend, WorkspaceBackend,
 };
 use rust_decimal::Decimal;
 use std::sync::Arc;
@@ -83,6 +84,7 @@ async fn spawn_server(
             display_name: "引导管理员".into(),
             permissions: permissions.into_iter().map(str::to_string).collect(),
             authorization: cablepilot_core::domain::identity::AuthorizationPolicy::unrestricted(),
+            team_ids: Vec::new(),
         },
     };
     let database: Arc<dyn cablepilot_core::repository::Database> = db.clone();
@@ -141,8 +143,30 @@ async fn exercise_locations<B: WorkspaceBackend>(
         .create_sku("SKU-LOCATION", "库位移库测试电缆", true)
         .await
         .unwrap();
+    let zone_input = CreateWarehouseZoneInput {
+        warehouse_id,
+        code: "ZONE-A".into(),
+        name: "正常存储区".into(),
+        zone_type: WarehouseZoneType::Normal,
+        idempotency_key: "zone-create".into(),
+    };
+    let zone = backend
+        .create_warehouse_zone(zone_input.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        backend.create_warehouse_zone(zone_input).await.unwrap(),
+        zone
+    );
+    assert!(backend
+        .list_warehouse_zones(warehouse_id)
+        .await
+        .unwrap()
+        .iter()
+        .any(|tree| tree.zone == zone));
     let rack_input = CreateWarehouseRackInput {
         warehouse_id,
+        zone_id: zone.id,
         code: "A".into(),
         name: "电缆区".into(),
         idempotency_key: "rack-create".into(),
@@ -299,6 +323,7 @@ async fn business_view_only_account_can_read_but_cannot_adjust_locations() {
         backend
             .create_warehouse_rack(CreateWarehouseRackInput {
                 warehouse_id: data.warehouse.id,
+                zone_id: uuid::Uuid::new_v4(),
                 code: "DENIED".into(),
                 name: "禁止写入".into(),
                 idempotency_key: "denied-rack".into(),

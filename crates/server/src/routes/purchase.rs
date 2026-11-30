@@ -507,6 +507,7 @@ mod tests {
             display_name: "测试用户".into(),
             permissions: permissions.iter().map(|p| (*p).to_string()).collect(),
             authorization: AuthorizationPolicy::unrestricted(),
+            team_ids: Vec::new(),
         }
     }
 
@@ -636,6 +637,7 @@ mod tests {
                 display_name: "测试管理员".into(),
                 permissions: permission::ALL.iter().map(|p| p.to_string()).collect(),
                 authorization: AuthorizationPolicy::unrestricted(),
+                team_ids: Vec::new(),
             },
         };
         PurchaseRouteTestState {
@@ -687,6 +689,7 @@ mod tests {
             display_name: "受限采购".into(),
             permissions: vec![permission::PURCHASE_MANAGE.into()],
             authorization: AuthorizationPolicy {
+                team_ids: Vec::new(),
                 data_scopes: vec![
                     DataScopeRule::allow("*", ScopeType::Tenant, None),
                     DataScopeRule::deny(
@@ -776,6 +779,7 @@ mod tests {
                 permission::FINANCE_MANAGE.into(),
             ],
             authorization: AuthorizationPolicy {
+                team_ids: Vec::new(),
                 data_scopes: vec![DataScopeRule::allow("*", ScopeType::Tenant, None)],
                 field_permissions: vec![
                     FieldPermissionRule {
@@ -923,7 +927,9 @@ pub async fn list_receipts(
     State(s): State<AppState>,
     auth: Auth,
 ) -> Result<Json<Vec<serde_json::Value>>, ApiError> {
-    auth.require(permission::INVENTORY_VIEW)?;
+    if !auth.can(permission::INVENTORY_VIEW) && !auth.can(permission::INVENTORY_RECEIVE) {
+        return Err(cablepilot_core::AppError::Forbidden("缺少库存查看或入库权限".into()).into());
+    }
     let receipts = s
         .purchase
         .list_receipts(s.company.tenant_id)

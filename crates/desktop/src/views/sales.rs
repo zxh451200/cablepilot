@@ -60,6 +60,7 @@ struct OrderActionDraft {
 #[derive(Default)]
 pub struct SalesForm {
     customer_id: Option<Uuid>,
+    team_id: Option<Entity<InputState>>,
     order_lines: Vec<OrderLineDraft>,
     selected_order: Option<Uuid>,
     /// 附件面板独立选择，避免交付/取消表单清除附件待重试请求。
@@ -123,6 +124,10 @@ pub fn render(
 ) -> AnyElement {
     let wb = app.workbench.as_mut().unwrap();
     wb.sales_form.ensure_action_reason(window, cx);
+    if wb.sales_form.team_id.is_none() {
+        wb.sales_form.team_id =
+            Some(cx.new(|cx| InputState::new(window, cx).placeholder("团队 ID，可留空")));
+    }
     wb.sales_form.ensure_deliver(window, cx);
     if wb.sales_form.order_lines.is_empty() {
         wb.sales_form.add_line(window, cx);
@@ -771,6 +776,7 @@ fn render_create_form(
         );
     }
 
+    let team_id = wb.sales_form.team_id.clone().unwrap();
     div()
         .flex()
         .flex_col()
@@ -784,6 +790,7 @@ fn render_create_form(
         .child(section_title("新建销售订单"))
         .child(section_title("选择客户"))
         .child(customer_picker)
+        .child(field("团队 ID", &team_id, 280.))
         .child(section_title("订单明细"))
         .child(line_rows)
         .child(
@@ -845,6 +852,7 @@ fn render_create_form(
                         }
                         let input = crate::backend::CreateSalesOrderInput {
                             customer_id,
+                            team_id: None,
                             lines,
                             note: None,
                         };

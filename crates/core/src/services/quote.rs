@@ -35,6 +35,34 @@ impl QuoteService {
         valid_until: Option<String>,
         note: Option<String>,
     ) -> Result<(SalesQuote, Vec<SalesQuoteLine>), AppError> {
+        self.create_quote_with_actor(
+            tenant_id,
+            organization_id,
+            customer_id,
+            warehouse_id,
+            lines,
+            valid_until,
+            note,
+            None,
+            None,
+        )
+        .await
+    }
+
+    /// 建报价草稿；HTTP 认证用户写入负责人，团队归属必须有效。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_quote_with_actor(
+        &self,
+        tenant_id: TenantId,
+        organization_id: crate::domain::ids::OrganizationId,
+        customer_id: crate::domain::ids::PartnerId,
+        warehouse_id: crate::domain::ids::WarehouseId,
+        lines: Vec<NewQuoteLine>,
+        valid_until: Option<String>,
+        note: Option<String>,
+        owner_user_id: Option<crate::domain::ids::UserId>,
+        team_id: Option<crate::domain::ids::TeamId>,
+    ) -> Result<(SalesQuote, Vec<SalesQuoteLine>), AppError> {
         if lines.is_empty() {
             return Err(AppError::Validation("报价单至少要有一行".into()));
         }
@@ -49,6 +77,8 @@ impl QuoteService {
             document_no,
             customer_id,
             warehouse_id,
+            owner_user_id,
+            team_id,
             document_date: OffsetDateTime::now_utc().date().to_string(),
             valid_until,
             status: QuoteStatus::Draft,

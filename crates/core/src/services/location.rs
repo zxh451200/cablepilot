@@ -5,7 +5,9 @@ use crate::domain::inventory::{
     BalanceKey, InventoryBalance, LedgerEntry, MovementKind, SourceDocumentType, SourceRef,
 };
 use crate::domain::location::{
-    ReelLocationMove, ReelLocationMoveStatus, WarehouseLocation, WarehouseLocationId, WarehouseRack,
+    ReelLocationMove, ReelLocationMoveStatus, WarehouseLocation, WarehouseLocationId,
+    WarehouseRack, WarehouseRackTree, WarehouseZone, WarehouseZoneId, WarehouseZoneTree,
+    WarehouseZoneType,
 };
 use crate::domain::quantity::Money;
 use crate::domain::reel::CableReel;
@@ -20,10 +22,48 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateWarehouseZoneCommand {
+    pub tenant_id: TenantId,
+    pub organization_id: OrganizationId,
+    pub warehouse_id: WarehouseId,
+    pub code: String,
+    pub name: String,
+    pub zone_type: WarehouseZoneType,
+    pub idempotency_key: String,
+    pub actor_user_id: Option<UserId>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdateWarehouseZoneCommand {
+    pub tenant_id: TenantId,
+    pub organization_id: OrganizationId,
+    pub warehouse_id: WarehouseId,
+    pub zone_id: WarehouseZoneId,
+    pub name: String,
+    pub zone_type: WarehouseZoneType,
+    pub expected_version: i64,
+    pub idempotency_key: String,
+    pub actor_user_id: Option<UserId>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SetWarehouseZoneStatusCommand {
+    pub tenant_id: TenantId,
+    pub organization_id: OrganizationId,
+    pub warehouse_id: WarehouseId,
+    pub zone_id: WarehouseZoneId,
+    pub is_active: bool,
+    pub expected_version: i64,
+    pub idempotency_key: String,
+    pub actor_user_id: Option<UserId>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CreateWarehouseRackCommand {
     pub tenant_id: TenantId,
     pub organization_id: OrganizationId,
     pub warehouse_id: WarehouseId,
+    pub zone_id: WarehouseZoneId,
     pub code: String,
     pub name: String,
     pub idempotency_key: String,
@@ -81,6 +121,160 @@ pub struct ReelLocationMoveResult {
 }
 
 impl crate::services::inventory::InventoryService {
+    pub async fn create_warehouse_zone(
+        &self,
+        command: CreateWarehouseZoneCommand,
+    ) -> Result<WarehouseZone, AppError> {
+        let existing = self
+            .db
+            .list_warehouse_zones(
+                command.tenant_id,
+                command.organization_id,
+                command.warehouse_id,
+            )
+            .await?;
+        let hash = hash_request(&command)?;
+        let mut tx = self.db.begin().await?;
+        if let Some(json) = claim(&mut tx, &command, &hash).await? {
+            return serde_json::from_str(&json)
+                .map_err(|error| AppError::Storage(format!("幂等结果无法解析：{error}")));
+        }
+        validate_warehouse(
+            &mut tx,
+            command.tenant_id,
+            command.organization_id,
+            command.warehouse_id,
+        )
+        .await?;
+        let zone = WarehouseZone::new(
+            command.tenant_id,
+            command.organization_id,
+            command.warehouse_id,
+            &command.code,
+            &command.name,
+            command.zone_type,
+            OffsetDateTime::now_utc(),
+        )?;
+        zone.ensure_code_unique(&existing)?;
+        tx.insert_warehouse_zone(&zone).await?;
+        write_change(
+            &mut tx,
+            command.tenant_id,
+            command.actor_user_id,
+            "warehouse.zone_created",
+            "warehouse_zone",
+            zone.id,
+            &zone,
+        )
+        .await?;
+        save_response(&mut tx, &command, &zone).await?;
+        tx.commit().await?;
+        Ok(zone)
+    }
+
+    pub async fn update_warehouse_zone(
+        &self,
+        command: UpdateWarehouseZoneCommand,
+    ) -> Result<WarehouseZone, AppError> {
+        self.change_warehouse_zone(&command).await
+    }
+
+    pub async fn set_warehouse_zone_status(
+        &self,
+        command: SetWarehouseZoneStatusCommand,
+    ) -> Result<WarehouseZone, AppError> {
+        self.change_warehouse_zone(&command).await
+    }
+
+    async fn change_warehouse_zone<C: ZoneChangeCommand>(
+        &self,
+        command: &C,
+    ) -> Result<WarehouseZone, AppError> {
+        let hash = hash_request(command)?;
+        let mut tx = self.db.begin().await?;
+        if let Some(json) = claim(&mut tx, command, &hash).await? {
+            return serde_json::from_str(&json)
+                .map_err(|error| AppError::Storage(format!("幂等结果无法解析：{error}")));
+        }
+        validate_expected_version(command.expected_version(), "expected_version")?;
+        validate_warehouse(
+            &mut tx,
+            command.tenant_id(),
+            command.organization_id(),
+            command.warehouse_id(),
+        )
+        .await?;
+        let mut zone = tx
+            .find_warehouse_zone_for_update(
+                command.tenant_id(),
+                command.organization_id(),
+                command.warehouse_id(),
+                command.zone_id(),
+            )
+            .await?
+            .ok_or_else(|| AppError::NotFound(format!("区域 {}", command.zone_id())))?;
+        if command.deactivates()
+            && zone.is_active
+            && tx
+                .warehouse_zone_has_reels(
+                    command.tenant_id(),
+                    command.organization_id(),
+                    command.warehouse_id(),
+                    command.zone_id(),
+                )
+                .await?
+        {
+            return Err(AppError::Conflict(
+                "区域内仍有盘号，请先移库后再停用".into(),
+            ));
+        }
+        command.apply(&mut zone, OffsetDateTime::now_utc())?;
+        tx.update_warehouse_zone(&zone, command.expected_version())
+            .await?;
+        write_zone_change(&mut tx, command, command.event_type(), &zone).await?;
+        save_response(&mut tx, command, &zone).await?;
+        tx.commit().await?;
+        Ok(zone)
+    }
+
+    pub async fn list_warehouse_zone_trees(
+        &self,
+        tenant_id: TenantId,
+        organization_id: OrganizationId,
+        warehouse_id: WarehouseId,
+    ) -> Result<Vec<WarehouseZoneTree>, AppError> {
+        let zones = self
+            .db
+            .list_warehouse_zones(tenant_id, organization_id, warehouse_id)
+            .await?;
+        let racks = self
+            .db
+            .list_warehouse_racks(tenant_id, organization_id, warehouse_id)
+            .await?;
+        let locations = self
+            .db
+            .list_warehouse_locations(tenant_id, organization_id, warehouse_id)
+            .await?;
+        Ok(zones
+            .into_iter()
+            .map(|zone| WarehouseZoneTree {
+                racks: racks
+                    .iter()
+                    .filter(|rack| rack.zone_id == Some(zone.id))
+                    .map(|rack| WarehouseRackTree {
+                        locations: locations
+                            .iter()
+                            .filter(|location| location.rack_id == rack.id)
+                            .cloned()
+                            .collect(),
+                        rack: rack.clone(),
+                    })
+                    .collect(),
+                zone,
+            })
+            .collect())
+    }
+
     pub async fn create_warehouse_rack(
         &self,
         command: CreateWarehouseRackCommand,
@@ -106,23 +300,32 @@ impl crate::services::inventory::InventoryService {
             command.warehouse_id,
         )
         .await?;
-        let rack = WarehouseRack::new_with_name(
+        let zone = load_active_zone(
+            &mut tx,
             command.tenant_id,
             command.organization_id,
             command.warehouse_id,
+            command.zone_id,
+        )
+        .await?;
+        let rack = WarehouseRack::new_in_zone(
+            command.tenant_id,
+            command.organization_id,
+            command.warehouse_id,
+            &zone,
             &command.code,
             &command.name,
         )?;
         rack.ensure_code_unique(&existing)?;
         tx.insert_warehouse_rack(&rack).await?;
-        write_audit(
+        write_change(
             &mut tx,
             command.tenant_id,
             command.actor_user_id,
             "warehouse.rack_created",
             "warehouse_rack",
             rack.id,
-            serde_json::to_value(&rack).map_err(|error| AppError::Storage(error.to_string()))?,
+            &rack,
         )
         .await?;
         save_response(&mut tx, &command, &rack).await?;
@@ -167,6 +370,18 @@ impl crate::services::inventory::InventoryService {
             .into_iter()
             .find(|rack| rack.id == command.rack_id)
             .ok_or_else(|| AppError::NotFound(format!("货架 {}", command.rack_id)))?;
+        let zone_id = rack
+            .zone_id
+            .ok_or_else(|| AppError::Validation("旧货架尚未分配区域，请先迁移到启用区域".into()))?;
+        let zone = load_active_zone(
+            &mut tx,
+            command.tenant_id,
+            command.organization_id,
+            command.warehouse_id,
+            zone_id,
+        )
+        .await?;
+        zone.validate_rack(&rack)?;
         let parent = match command.parent_id {
             Some(parent_id) => Some(
                 existing
@@ -176,11 +391,12 @@ impl crate::services::inventory::InventoryService {
             ),
             None => None,
         };
-        let mut location = WarehouseLocation::new_with_parent(
+        let mut location = WarehouseLocation::new_with_parent_in_zone(
             command.tenant_id,
             command.organization_id,
             command.warehouse_id,
             &rack,
+            &zone,
             parent,
             &command.code,
             &command.name,
@@ -192,15 +408,14 @@ impl crate::services::inventory::InventoryService {
         location.validate_parent(&existing)?;
         location.ensure_code_unique(&existing)?;
         tx.insert_warehouse_location(&location).await?;
-        write_audit(
+        write_change(
             &mut tx,
             command.tenant_id,
             command.actor_user_id,
             "warehouse.location_created",
             "warehouse_location",
             location.id,
-            serde_json::to_value(&location)
-                .map_err(|error| AppError::Storage(error.to_string()))?,
+            &location,
         )
         .await?;
         save_response(&mut tx, &command, &location).await?;
@@ -577,7 +792,44 @@ async fn load_location(
         return Err(AppError::Validation("库位不属于指定仓库".into()));
     }
     location.ensure_active()?;
+    let rack = tx
+        .get_warehouse_rack(
+            command.tenant_id(),
+            command.organization_id(),
+            command.warehouse_id(),
+            location.rack_id,
+        )
+        .await?
+        .ok_or_else(|| AppError::NotFound(format!("货架 {}", location.rack_id)))?;
+    location.validate_rack(&rack)?;
+    if let Some(zone_id) = location.zone_id {
+        let zone = tx
+            .get_warehouse_zone(
+                command.tenant_id(),
+                command.organization_id(),
+                command.warehouse_id(),
+                zone_id,
+            )
+            .await?
+            .ok_or_else(|| AppError::NotFound(format!("区域 {zone_id}")))?;
+        location.ensure_zone_active(Some(&zone))?;
+    }
     Ok(location)
+}
+
+async fn load_active_zone(
+    tx: &mut Box<dyn Transaction>,
+    tenant_id: TenantId,
+    organization_id: OrganizationId,
+    warehouse_id: WarehouseId,
+    zone_id: WarehouseZoneId,
+) -> Result<WarehouseZone, AppError> {
+    let zone = tx
+        .get_warehouse_zone(tenant_id, organization_id, warehouse_id, zone_id)
+        .await?
+        .ok_or_else(|| AppError::NotFound(format!("区域 {zone_id}")))?;
+    zone.ensure_active()?;
+    Ok(zone)
 }
 
 trait LocationScope {
@@ -671,6 +923,123 @@ trait IdempotencyCommand {
     fn idempotency_key(&self) -> &str;
 }
 
+trait ZoneChangeCommand: IdempotencyCommand + serde::Serialize {
+    fn organization_id(&self) -> OrganizationId;
+    fn warehouse_id(&self) -> WarehouseId;
+    fn zone_id(&self) -> WarehouseZoneId;
+    fn expected_version(&self) -> i64;
+    fn actor_user_id(&self) -> Option<UserId>;
+    fn event_type(&self) -> &'static str;
+    fn deactivates(&self) -> bool;
+    fn apply(
+        &self,
+        zone: &mut WarehouseZone,
+        updated_at: OffsetDateTime,
+    ) -> Result<(), DomainError>;
+}
+
+impl ZoneChangeCommand for UpdateWarehouseZoneCommand {
+    fn organization_id(&self) -> OrganizationId {
+        self.organization_id
+    }
+    fn warehouse_id(&self) -> WarehouseId {
+        self.warehouse_id
+    }
+    fn zone_id(&self) -> WarehouseZoneId {
+        self.zone_id
+    }
+    fn expected_version(&self) -> i64 {
+        self.expected_version
+    }
+    fn actor_user_id(&self) -> Option<UserId> {
+        self.actor_user_id
+    }
+    fn event_type(&self) -> &'static str {
+        "warehouse.zone_updated"
+    }
+    fn deactivates(&self) -> bool {
+        false
+    }
+    fn apply(
+        &self,
+        zone: &mut WarehouseZone,
+        updated_at: OffsetDateTime,
+    ) -> Result<(), DomainError> {
+        zone.update(
+            &self.name,
+            self.zone_type,
+            zone.is_active,
+            self.expected_version,
+            updated_at,
+        )
+    }
+}
+
+impl ZoneChangeCommand for SetWarehouseZoneStatusCommand {
+    fn organization_id(&self) -> OrganizationId {
+        self.organization_id
+    }
+    fn warehouse_id(&self) -> WarehouseId {
+        self.warehouse_id
+    }
+    fn zone_id(&self) -> WarehouseZoneId {
+        self.zone_id
+    }
+    fn expected_version(&self) -> i64 {
+        self.expected_version
+    }
+    fn actor_user_id(&self) -> Option<UserId> {
+        self.actor_user_id
+    }
+    fn event_type(&self) -> &'static str {
+        "warehouse.zone_status_changed"
+    }
+    fn deactivates(&self) -> bool {
+        !self.is_active
+    }
+    fn apply(
+        &self,
+        zone: &mut WarehouseZone,
+        updated_at: OffsetDateTime,
+    ) -> Result<(), DomainError> {
+        let name = zone.name.clone();
+        zone.update(
+            &name,
+            zone.zone_type,
+            self.is_active,
+            self.expected_version,
+            updated_at,
+        )
+    }
+}
+
+impl IdempotencyCommand for CreateWarehouseZoneCommand {
+    fn tenant_id(&self) -> TenantId {
+        self.tenant_id
+    }
+    fn idempotency_key(&self) -> &str {
+        &self.idempotency_key
+    }
+}
+
+impl IdempotencyCommand for UpdateWarehouseZoneCommand {
+    fn tenant_id(&self) -> TenantId {
+        self.tenant_id
+    }
+    fn idempotency_key(&self) -> &str {
+        &self.idempotency_key
+    }
+}
+
+impl IdempotencyCommand for SetWarehouseZoneStatusCommand {
+    fn tenant_id(&self) -> TenantId {
+        self.tenant_id
+    }
+    fn idempotency_key(&self) -> &str {
+        &self.idempotency_key
+    }
+}
+
 impl IdempotencyCommand for CreateWarehouseRackCommand {
     fn tenant_id(&self) -> TenantId {
         self.tenant_id
@@ -738,6 +1107,57 @@ async fn write_audit(
         occurred_at: OffsetDateTime::now_utc(),
     })
     .await
+}
+
+async fn write_zone_change<C: ZoneChangeCommand, T: Serialize>(
+    tx: &mut Box<dyn Transaction>,
+    command: &C,
+    event_type: &str,
+    value: &T,
+) -> Result<(), AppError> {
+    write_change(
+        tx,
+        command.tenant_id(),
+        command.actor_user_id(),
+        event_type,
+        "warehouse_zone",
+        command.zone_id(),
+        value,
+    )
+    .await
+}
+
+async fn write_change<T: Serialize>(
+    tx: &mut Box<dyn Transaction>,
+    tenant_id: TenantId,
+    actor_user_id: Option<UserId>,
+    action: &str,
+    target_type: &str,
+    target_id: Uuid,
+    value: &T,
+) -> Result<(), AppError> {
+    let detail = serde_json::to_value(value)
+        .map_err(|error| AppError::Storage(format!("审计明细无法序列化：{error}")))?;
+    tx.append_audit(&AuditEvent {
+        id: new_id(),
+        tenant_id,
+        actor_user_id,
+        action: action.into(),
+        target_type: target_type.into(),
+        target_id,
+        detail: detail.clone(),
+        occurred_at: OffsetDateTime::now_utc(),
+    })
+    .await?;
+    tx.append_outbox(&OutboxEvent {
+        id: new_id(),
+        tenant_id,
+        event_type: action.into(),
+        payload: detail,
+        created_at: OffsetDateTime::now_utc(),
+    })
+    .await?;
+    Ok(())
 }
 
 #[cfg(test)]

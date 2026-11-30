@@ -948,7 +948,7 @@ fn authorized_cost(dto: &serde_json::Value) -> Result<Option<String>, AppError> 
                         "缆盘标签",
                         &format!("cost/{field}"),
                         "必须是金额",
-                    ))
+                    ));
                 }
             };
             if text.parse::<rust_decimal::Decimal>().is_err() {

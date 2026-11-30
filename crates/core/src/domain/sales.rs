@@ -5,7 +5,7 @@
 //! 交付复用 InventoryService 的统一过账入口（零切 / 整盘 / 按数量出库）。
 
 use crate::domain::ids::{
-    DocumentId, OrganizationId, PartnerId, ReelId, SkuId, TenantId, WarehouseId,
+    DocumentId, OrganizationId, PartnerId, ReelId, SkuId, TenantId, UserId, WarehouseId,
 };
 use crate::domain::quantity::Money;
 use crate::domain::DomainError;
@@ -75,6 +75,12 @@ pub struct SalesOrder {
     pub document_no: String,
     pub customer_id: PartnerId,
     pub warehouse_id: WarehouseId,
+    /// 创建时写入认证用户；历史数据为 None，不会因负责人规则自动获权。
+    #[serde(default)]
+    pub owner_user_id: Option<UserId>,
+    /// 可选团队；必须与负责人一样属于当前租户的有效成员关系。
+    #[serde(default)]
+    pub team_id: Option<crate::domain::ids::TeamId>,
     pub document_date: String,
     pub status: SalesOrderStatus,
     /// 审批状态：not_required / pending / approved / rejected（规格 26.5、23.10）。
@@ -605,6 +611,8 @@ mod tests {
             document_no: "SO-TEST".into(),
             customer_id: new_id(),
             warehouse_id: new_id(),
+            owner_user_id: None,
+            team_id: None,
             document_date: "2026-11-25".into(),
             status,
             approval_status,

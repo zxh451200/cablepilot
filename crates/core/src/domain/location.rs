@@ -9,7 +9,197 @@ use uuid::Uuid;
 
 pub type WarehouseRackId = Uuid;
 pub type WarehouseLocationId = Uuid;
+pub type WarehouseZoneId = Uuid;
 pub type ReelLocationMoveId = Uuid;
+
+/// 仓库区域的固定业务语义；不使用任意字符串表达区域类型。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WarehouseZoneType {
+    Normal,
+    Staging,
+    Quarantine,
+    Returns,
+    InTransit,
+}
+
+impl WarehouseZoneType {
+    pub fn as_code(self) -> &'static str {
+        match self {
+            Self::Normal => "normal",
+            Self::Staging => "staging",
+            Self::Quarantine => "quarantine",
+            Self::Returns => "returns",
+            Self::InTransit => "in_transit",
+        }
+    }
+
+    pub fn from_code(code: &str) -> Option<Self> {
+        match code {
+            "normal" => Some(Self::Normal),
+            "staging" => Some(Self::Staging),
+            "quarantine" => Some(Self::Quarantine),
+            "returns" => Some(Self::Returns),
+            "in_transit" => Some(Self::InTransit),
+            _ => None,
+        }
+    }
+}
+
+/// 多仓库区域。编码在租户、组织和仓库范围内唯一，状态修改使用乐观版本。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WarehouseZone {
+    pub id: WarehouseZoneId,
+    pub tenant_id: TenantId,
+    pub organization_id: OrganizationId,
+    pub warehouse_id: WarehouseId,
+    pub code: String,
+    pub name: String,
+    pub zone_type: WarehouseZoneType,
+    pub is_active: bool,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339")]
+    pub updated_at: OffsetDateTime,
+    pub version: i64,
+}
+
+impl WarehouseZone {
+    pub fn new(
+        tenant_id: TenantId,
+        organization_id: OrganizationId,
+        warehouse_id: WarehouseId,
+        code: &str,
+        name: &str,
+        zone_type: WarehouseZoneType,
+        created_at: OffsetDateTime,
+    ) -> Result<Self, DomainError> {
+        let zone = Self {
+            id: new_id(),
+            tenant_id,
+            organization_id,
+            warehouse_id,
+            code: normalize_code(code, "zone_code")?,
+            name: require_text(name, "zone_name")?,
+            zone_type,
+            is_active: true,
+            created_at,
+            updated_at: created_at,
+            version: 1,
+        };
+        zone.validate()?;
+        Ok(zone)
+    }
+
+    pub fn validate(&self) -> Result<(), DomainError> {
+        if normalize_code(&self.code, "zone_code")? != self.code {
+            return Err(DomainError::BalanceInvariant("区域编码未规范化".into()));
+        }
+        if self.code.chars().count() > 64 {
+            return Err(DomainError::BalanceInvariant(
+                "区域编码不能超过 64 个字符".into(),
+            ));
+        }
+        let name = require_text(&self.name, "zone_name")?;
+        if name.chars().count() > 128 {
+            return Err(DomainError::BalanceInvariant(
+                "区域名称不能超过 128 个字符".into(),
+            ));
+        }
+        if self.version < 1 {
+            return Err(DomainError::BalanceInvariant("区域版本必须大于 0".into()));
+        }
+        if self.updated_at < self.created_at {
+            return Err(DomainError::BalanceInvariant(
+                "区域更新时间不能早于创建时间".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn ensure_code_unique(&self, existing: &[Self]) -> Result<(), DomainError> {
+        self.validate()?;
+        if existing.iter().any(|zone| {
+            zone.id != self.id
+                && zone.tenant_id == self.tenant_id
+                && zone.organization_id == self.organization_id
+                && zone.warehouse_id == self.warehouse_id
+                && zone.code == self.code
+        }) {
+            return Err(DomainError::BalanceInvariant(format!(
+                "仓库 {} 已存在区域编码 {}",
+                self.warehouse_id, self.code
+            )));
+        }
+        Ok(())
+    }
+
+    pub fn ensure_active(&self) -> Result<(), DomainError> {
+        if !self.is_active {
+            return Err(DomainError::BalanceInvariant(format!(
+                "区域 {} 已停用，不能分配库存",
+                self.code
+            )));
+        }
+        Ok(())
+    }
+
+    pub fn validate_rack(&self, rack: &WarehouseRack) -> Result<(), DomainError> {
+        if rack.zone_id != Some(self.id)
+            || rack.tenant_id != self.tenant_id
+            || rack.organization_id != self.organization_id
+            || rack.warehouse_id != self.warehouse_id
+        {
+            return Err(DomainError::BalanceInvariant(
+                "货架必须属于同一租户、组织和仓库的指定区域".into(),
+            ));
+        }
+        self.ensure_active()?;
+        Ok(())
+    }
+
+    pub fn update(
+        &mut self,
+        name: &str,
+        zone_type: WarehouseZoneType,
+        is_active: bool,
+        expected_version: i64,
+        updated_at: OffsetDateTime,
+    ) -> Result<(), DomainError> {
+        if expected_version < 1 || self.version != expected_version {
+            return Err(DomainError::BalanceInvariant(format!(
+                "区域版本已过期：当前 {}，请求 {expected_version}",
+                self.version
+            )));
+        }
+        if updated_at < self.created_at {
+            return Err(DomainError::BalanceInvariant(
+                "区域更新时间不能早于创建时间".into(),
+            ));
+        }
+        self.name = require_text(name, "zone_name")?;
+        self.zone_type = zone_type;
+        self.is_active = is_active;
+        self.updated_at = updated_at;
+        self.version += 1;
+        self.validate()
+    }
+}
+
+/// 区域 -> 货架 -> 库位的只读树，供 HTTP 与桌面客户端共享同一契约。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WarehouseZoneTree {
+    #[serde(flatten)]
+    pub zone: WarehouseZone,
+    pub racks: Vec<WarehouseRackTree>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WarehouseRackTree {
+    #[serde(flatten)]
+    pub rack: WarehouseRack,
+    pub locations: Vec<WarehouseLocation>,
+}
 
 /// 仓库内的货架。编码在租户、组织和仓库范围内唯一。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -18,12 +208,14 @@ pub struct WarehouseRack {
     pub tenant_id: TenantId,
     pub organization_id: OrganizationId,
     pub warehouse_id: WarehouseId,
+    pub zone_id: Option<WarehouseZoneId>,
     pub code: String,
     pub name: String,
     pub is_active: bool,
 }
 
 impl WarehouseRack {
+    /// 保留旧数据/夹具的无区域构造；新业务创建必须使用 `new_in_zone`。
     pub fn new(
         tenant_id: TenantId,
         organization_id: OrganizationId,
@@ -36,10 +228,25 @@ impl WarehouseRack {
             tenant_id,
             organization_id,
             warehouse_id,
+            zone_id: None,
             name: code.clone(),
             code,
             is_active: true,
         })
+    }
+
+    pub fn new_in_zone(
+        tenant_id: TenantId,
+        organization_id: OrganizationId,
+        warehouse_id: WarehouseId,
+        zone: &WarehouseZone,
+        code: &str,
+        name: &str,
+    ) -> Result<Self, DomainError> {
+        let mut rack = Self::new_with_name(tenant_id, organization_id, warehouse_id, code, name)?;
+        rack.zone_id = Some(zone.id);
+        zone.validate_rack(&rack)?;
+        Ok(rack)
     }
 
     pub fn new_with_name(
@@ -90,6 +297,7 @@ pub struct WarehouseLocation {
     pub organization_id: OrganizationId,
     pub warehouse_id: WarehouseId,
     pub rack_id: WarehouseRackId,
+    pub zone_id: Option<WarehouseZoneId>,
     pub parent_id: Option<WarehouseLocationId>,
     pub code: String,
     pub name: String,
@@ -121,6 +329,7 @@ impl WarehouseLocation {
             organization_id,
             warehouse_id,
             rack_id: rack.id,
+            zone_id: rack.zone_id,
             parent_id: None,
             code: code.clone(),
             name: code,
@@ -154,6 +363,37 @@ impl WarehouseLocation {
         Ok(location)
     }
 
+    /// 新库位必须继承启用货架的有效区域，父级也必须位于同一货架和区域。
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_parent_in_zone(
+        tenant_id: TenantId,
+        organization_id: OrganizationId,
+        warehouse_id: WarehouseId,
+        rack: &WarehouseRack,
+        zone: &WarehouseZone,
+        parent: Option<&WarehouseLocation>,
+        code: &str,
+        name: &str,
+        location_type: &str,
+        picking_sequence: i32,
+    ) -> Result<Self, DomainError> {
+        zone.validate_rack(rack)?;
+        let mut location = Self::new_with_parent(
+            tenant_id,
+            organization_id,
+            warehouse_id,
+            rack,
+            parent,
+            code,
+            name,
+            location_type,
+            picking_sequence,
+        )?;
+        location.zone_id = Some(zone.id);
+        location.validate_zone(zone)?;
+        Ok(location)
+    }
+
     pub fn validate(&self) -> Result<(), DomainError> {
         let code = normalize_code(&self.code, "location_code")?;
         if code != self.code {
@@ -177,6 +417,8 @@ impl WarehouseLocation {
             || parent.tenant_id != self.tenant_id
             || parent.organization_id != self.organization_id
             || parent.warehouse_id != self.warehouse_id
+            || parent.rack_id != self.rack_id
+            || parent.zone_id != self.zone_id
         {
             return Err(DomainError::BalanceInvariant(
                 "父级库位必须属于同一租户、组织和仓库且不能是自身".into(),
@@ -206,9 +448,11 @@ impl WarehouseLocation {
             if parent.tenant_id != self.tenant_id
                 || parent.organization_id != self.organization_id
                 || parent.warehouse_id != self.warehouse_id
+                || parent.rack_id != self.rack_id
+                || parent.zone_id != self.zone_id
             {
                 return Err(DomainError::BalanceInvariant(
-                    "父级库位必须属于同一租户、组织和仓库".into(),
+                    "父级库位必须属于同一租户、组织、仓库、货架和区域".into(),
                 ));
             }
             match parent.parent_id {
@@ -224,17 +468,41 @@ impl WarehouseLocation {
             || self.tenant_id != rack.tenant_id
             || self.organization_id != rack.organization_id
             || self.warehouse_id != rack.warehouse_id
+            || self.zone_id != rack.zone_id
         {
             return Err(DomainError::BalanceInvariant(
-                "货架与库位必须属于同一租户、组织和仓库".into(),
+                "货架与库位必须属于同一租户、组织、仓库和区域".into(),
             ));
         }
-        normalize_code(&self.code, "location_code")?;
         self.validate()?;
         if !rack.is_active {
             return Err(DomainError::BalanceInvariant("货架已停用".into()));
         }
         Ok(())
+    }
+
+    /// 新库位必须与区域及货架同作用域；无区域旧库位仍可读取。
+    pub fn validate_zone(&self, zone: &WarehouseZone) -> Result<(), DomainError> {
+        if self.zone_id != Some(zone.id)
+            || self.tenant_id != zone.tenant_id
+            || self.organization_id != zone.organization_id
+            || self.warehouse_id != zone.warehouse_id
+        {
+            return Err(DomainError::BalanceInvariant(
+                "库位必须属于同一租户、组织和仓库的指定区域".into(),
+            ));
+        }
+        zone.ensure_active()
+    }
+
+    pub fn ensure_zone_active(&self, zone: Option<&WarehouseZone>) -> Result<(), DomainError> {
+        match (self.zone_id, zone) {
+            (Some(_), Some(zone)) => self.validate_zone(zone),
+            (None, None) => Ok(()),
+            _ => Err(DomainError::BalanceInvariant(
+                "库位区域与区域记录不一致".into(),
+            )),
+        }
     }
 
     pub fn ensure_active(&self) -> Result<(), DomainError> {
@@ -958,6 +1226,180 @@ mod tests {
         let mut inactive_rack = f.rack.clone();
         inactive_rack.is_active = false;
         assert!(f.from.validate_rack(&inactive_rack).is_err());
+    }
+
+    #[test]
+    fn zone_types_are_fixed_and_zone_rack_location_scopes_are_checked() {
+        let tenant_id = new_id();
+        let organization_id = new_id();
+        let warehouse_id = new_id();
+        let now = datetime!(2026-01-01 08:00 UTC);
+        let zone = WarehouseZone::new(
+            tenant_id,
+            organization_id,
+            warehouse_id,
+            " Z-NORMAL ",
+            "正常存储区",
+            WarehouseZoneType::Normal,
+            now,
+        )
+        .unwrap();
+        assert_eq!(zone.code, "Z-NORMAL");
+        assert_eq!(zone.version, 1);
+        assert_eq!(
+            WarehouseZoneType::from_code("in_transit"),
+            Some(WarehouseZoneType::InTransit)
+        );
+        assert!(WarehouseZoneType::from_code("arbitrary").is_none());
+        assert!(serde_json::from_value::<WarehouseZoneType>(serde_json::json!("other")).is_err());
+
+        let duplicate = WarehouseZone::new(
+            tenant_id,
+            organization_id,
+            warehouse_id,
+            "Z-NORMAL",
+            "重复区域",
+            WarehouseZoneType::Staging,
+            now,
+        )
+        .unwrap();
+        assert!(duplicate
+            .ensure_code_unique(std::slice::from_ref(&zone))
+            .is_err());
+        let rack = WarehouseRack::new_in_zone(
+            tenant_id,
+            organization_id,
+            warehouse_id,
+            &zone,
+            "A",
+            "A 货架",
+        )
+        .unwrap();
+        let location = WarehouseLocation::new_with_parent_in_zone(
+            tenant_id,
+            organization_id,
+            warehouse_id,
+            &rack,
+            &zone,
+            None,
+            "A-01",
+            "A-01 库位",
+            "storage",
+            100,
+        )
+        .unwrap();
+        assert_eq!(location.zone_id, Some(zone.id));
+        location.validate_zone(&zone).unwrap();
+
+        let mut wrong_scope = zone.clone();
+        wrong_scope.warehouse_id = new_id();
+        assert!(wrong_scope.validate_rack(&rack).is_err());
+        let other_zone = WarehouseZone::new(
+            tenant_id,
+            organization_id,
+            warehouse_id,
+            "Z-OTHER",
+            "暂存区",
+            WarehouseZoneType::Staging,
+            now,
+        )
+        .unwrap();
+        let other_rack = WarehouseRack::new_in_zone(
+            tenant_id,
+            organization_id,
+            warehouse_id,
+            &other_zone,
+            "B",
+            "B 货架",
+        )
+        .unwrap();
+        assert!(WarehouseLocation::new_with_parent_in_zone(
+            tenant_id,
+            organization_id,
+            warehouse_id,
+            &other_rack,
+            &zone,
+            None,
+            "B-01",
+            "跨区库位",
+            "storage",
+            100,
+        )
+        .is_err());
+        let child = WarehouseLocation::new_with_parent_in_zone(
+            tenant_id,
+            organization_id,
+            warehouse_id,
+            &rack,
+            &zone,
+            Some(&location),
+            "A-01-01",
+            "子库位",
+            "bin",
+            10,
+        )
+        .unwrap();
+        let mut cyclic = location.clone();
+        cyclic.parent_id = Some(child.id);
+        assert!(child.validate_parent(&[cyclic, child.clone()]).is_err());
+
+        let mut inactive = zone.clone();
+        inactive.is_active = false;
+        assert!(inactive.ensure_active().is_err());
+        assert!(WarehouseRack::new_in_zone(
+            tenant_id,
+            organization_id,
+            warehouse_id,
+            &inactive,
+            "C",
+            "停用区域货架",
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn zone_updates_require_current_version_and_legacy_locations_allow_null_zone() {
+        let now = datetime!(2026-01-01 08:00 UTC);
+        let mut zone = WarehouseZone::new(
+            new_id(),
+            new_id(),
+            new_id(),
+            "ZONE",
+            "区域",
+            WarehouseZoneType::Normal,
+            now,
+        )
+        .unwrap();
+        let before = zone.clone();
+        assert!(zone
+            .update("停用", WarehouseZoneType::Returns, false, 2, now)
+            .is_err());
+        assert_eq!(zone, before);
+        zone.update(
+            "退货区",
+            WarehouseZoneType::Returns,
+            false,
+            1,
+            datetime!(2026-01-01 09:00 UTC),
+        )
+        .unwrap();
+        assert_eq!(zone.version, 2);
+        assert!(!zone.is_active);
+        assert_eq!(zone.zone_type, WarehouseZoneType::Returns);
+
+        let rack = WarehouseRack::new(new_id(), new_id(), new_id(), "LEGACY").unwrap();
+        let location = WarehouseLocation::new(
+            rack.tenant_id,
+            rack.organization_id,
+            rack.warehouse_id,
+            &rack,
+            "LEGACY-01",
+        )
+        .unwrap();
+        assert_eq!(rack.zone_id, None);
+        assert_eq!(location.zone_id, None);
+        location.validate_rack(&rack).unwrap();
+        location.ensure_zone_active(None).unwrap();
     }
 
     #[test]

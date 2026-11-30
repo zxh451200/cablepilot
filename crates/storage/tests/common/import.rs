@@ -18,6 +18,7 @@ fn actor(tenant_id: TenantId, user_id: UserId) -> AuthContext {
             .map(|value| value.to_string())
             .collect(),
         authorization: AuthorizationPolicy::unrestricted(),
+        team_ids: Vec::new(),
     }
 }
 
@@ -151,7 +152,18 @@ pub async fn import_lifecycle_contract(db: Arc<dyn Database>) {
     assert_eq!(committed.committed_rows, 1);
     assert_eq!(
         setup
-            .get_sku(company.tenant_id, valid.entity_id.unwrap())
+            .get_sku(
+                company.tenant_id,
+                service
+                    .rows(&operator, organization_id, first.id, 100, 0)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .find(|row| row.business_key == "IMPORT-001")
+                    .unwrap()
+                    .entity_id
+                    .unwrap()
+            )
             .await
             .unwrap()
             .code,

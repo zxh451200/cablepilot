@@ -97,6 +97,7 @@ async fn spawn_server() -> ServerConfig {
                 .map(|item| item.to_string())
                 .collect(),
             authorization: AuthorizationPolicy::unrestricted(),
+            team_ids: Vec::new(),
         },
     };
     let database: Arc<dyn cablepilot_core::repository::Database> = db.clone();
@@ -135,6 +136,7 @@ async fn seed_confirmed_order(backend: &BusinessBackend, suffix: &str) -> (Sales
     let (order, _) = backend
         .create_sales_order(CreateSalesOrderInput {
             customer_id: customer.id,
+            team_id: None,
             lines: vec![CreateSalesOrderLineInput {
                 sku_id: sku.id,
                 ordered_qty: d("20"),

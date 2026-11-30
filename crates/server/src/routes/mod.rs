@@ -20,6 +20,7 @@ mod partners;
 mod printing;
 mod purchase;
 mod quality;
+mod reel_assets;
 mod reels;
 mod sales;
 mod shipments;
@@ -38,7 +39,8 @@ use cablepilot_core::domain::ids::{OrganizationId, WarehouseId};
 use cablepilot_core::domain::reel::CableReel;
 use cablepilot_core::repository::Database;
 use cablepilot_core::services::{
-    BackgroundService, ImportService, OpeningStockService, OutboxWorker, StockPlanningService,
+    BackgroundService, ImportService, OpeningStockService, OutboxWorker, ReelAssetService,
+    StockPlanningService,
 };
 use cablepilot_core::AppError;
 use serde::Serialize;
@@ -297,6 +299,18 @@ fn build_router(state: AppState, database: Option<Arc<dyn Database>>) -> Result<
         .route("/company", get(skus::get_company))
         .route("/warehouses", get(skus::list_warehouses))
         .route(
+            "/warehouses/{warehouse_id}/zones",
+            get(inventory::list_zones).post(inventory::create_zone),
+        )
+        .route(
+            "/warehouses/{warehouse_id}/zones/{zone_id}",
+            axum::routing::patch(inventory::update_zone),
+        )
+        .route(
+            "/warehouses/{warehouse_id}/zones/{zone_id}/status",
+            axum::routing::post(inventory::set_zone_status),
+        )
+        .route(
             "/warehouses/{warehouse_id}/racks",
             get(inventory::list_racks).post(inventory::create_rack),
         )
@@ -393,6 +407,23 @@ fn build_router(state: AppState, database: Option<Arc<dyn Database>>) -> Result<
             axum::routing::delete(partners::remove_contact),
         )
         .route("/reels", get(reels::list))
+        .route(
+            "/reel-asset-settings",
+            get(reel_assets::get_settings).put(reel_assets::update_settings),
+        )
+        .route(
+            "/reel-assets",
+            get(reel_assets::list).post(reel_assets::create),
+        )
+        .route(
+            "/reel-assets/partner-options",
+            get(reel_assets::list_partner_options),
+        )
+        .route("/reel-assets/{id}", get(reel_assets::get))
+        .route(
+            "/reel-assets/{id}/transitions",
+            post(reel_assets::transition),
+        )
         .route("/reels/receive", post(reels::receive))
         .route("/reels/{id}/cut", post(reels::cut))
         .route("/reels/{id}/issue-whole", post(reels::issue_whole))
@@ -598,6 +629,7 @@ fn build_router(state: AppState, database: Option<Arc<dyn Database>>) -> Result<
             "/finance/documents/{id}/payments",
             post(finance::record_payment),
         )
+        .route("/finance/documents/{id}/void", post(finance::void_document))
         .route(
             "/finance/payments",
             get(finance::list_payments).post(finance::record_allocated_payment),
@@ -722,9 +754,11 @@ fn build_router(state: AppState, database: Option<Arc<dyn Database>>) -> Result<
             "/users/{id}/authorization",
             get(identity::user_authorization).put(identity::replace_user_authorization),
         );
+    let health_database = database.clone();
     let protected = if let Some(database) = database {
         // StockPlanningService 与仓储同源注入，避免为兼容既有 AppState 字面量而复制数据库连接。
         let stock_planning = StockPlanningService::new(database.clone());
+        let reel_assets = ReelAssetService::new(database.clone());
         let imports = ImportService::new(database.clone());
         let opening_stock = OpeningStockService::new(database.clone());
         let background = BackgroundService::new(database.clone());
@@ -736,6 +770,7 @@ fn build_router(state: AppState, database: Option<Arc<dyn Database>>) -> Result<
         protected
             .layer(Extension(ai_runtime))
             .layer(Extension(stock_planning))
+            .layer(Extension(reel_assets))
             .layer(Extension(imports))
             .layer(Extension(opening_stock))
             .layer(Extension(background))
@@ -764,5 +799,8 @@ fn build_router(state: AppState, database: Option<Arc<dyn Database>>) -> Result<
         .route("/mobile/{*path}", get(mobile::not_found))
         .nest("/api/v1", protected)
         .with_state(state);
-    Ok(router)
+    Ok(match health_database {
+        Some(database) => router.layer(Extension(database)),
+        None => router,
+    })
 }

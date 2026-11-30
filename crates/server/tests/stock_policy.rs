@@ -371,6 +371,7 @@ async fn spawn_server() -> TestServer {
             display_name: "管理员".into(),
             permissions: permission::ALL.iter().map(|p| p.to_string()).collect(),
             authorization: AuthorizationPolicy::unrestricted(),
+            team_ids: Vec::new(),
         },
     };
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -691,6 +692,13 @@ async fn refresh(server: &TestServer, token: &str, key: &str, as_of: &str) -> Re
     .await
 }
 
+async fn count_rows(server: &TestServer, sql: &str) -> i64 {
+    sqlx::query_scalar(sql)
+        .fetch_one(&server.pool)
+        .await
+        .unwrap()
+}
+
 #[tokio::test]
 async fn stock_planning_http_calculates_episodes_cas_and_draft_without_orders() {
     let server = spawn_server().await;
@@ -977,6 +985,296 @@ async fn stock_planning_http_calculates_episodes_cas_and_draft_without_orders() 
         .body
         .to_string()
         .contains(StockAlertStatus::Resolved.as_code()));
+}
+
+#[tokio::test]
+async fn purchase_suggestion_http_conversion_enforces_scope_and_rolls_back_failed_claims() {
+    let server = spawn_server().await;
+    seed_planning(&server).await;
+
+    // 三个建议分别覆盖正常维度、跨仓库范围和 Explicit Deny SKU。
+    for (warehouse, sku, suffix, target_stock) in [
+        (server.warehouse_a, server.sku.id, "allowed", 35),
+        (
+            server.warehouse_b,
+            server.other_sku.id,
+            "cross-warehouse",
+            35,
+        ),
+        (server.warehouse_a, server.other_sku.id, "denied-sku", 2000),
+    ] {
+        let policy = request(
+            &server,
+            "PUT",
+            &policy_path(&server, warehouse, sku),
+            Some(&server.manager_token),
+            Some(&format!("convert-policy-{suffix}")),
+            policy_body(None, target_stock),
+        )
+        .await;
+        assert_eq!(policy.status, 200, "{suffix}: {policy:?}");
+        let refreshed = request(
+            &server,
+            "POST",
+            &refresh_path(&server, warehouse, sku),
+            Some(&server.manager_token),
+            Some(&format!("convert-refresh-{suffix}")),
+            json!({ "as_of": T0 }),
+        )
+        .await;
+        assert_eq!(refreshed.status, 200, "{suffix}: {refreshed:?}");
+        assert!(refreshed.body["suggestion"]["id"].is_string());
+    }
+    let suggestions = request(
+        &server,
+        "GET",
+        "/api/v1/purchase-suggestions",
+        Some(&server.manager_token),
+        None,
+        Value::Null,
+    )
+    .await;
+    assert_eq!(suggestions.status, 200, "{suggestions:?}");
+    let rows = suggestions.body.as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    let suggestion_id = |warehouse: WarehouseId, sku: SkuId| {
+        rows.iter()
+            .find(|row| {
+                row["warehouse_id"].as_str() == Some(&warehouse.to_string())
+                    && row["sku_id"].as_str() == Some(&sku.to_string())
+            })
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let allowed = suggestion_id(server.warehouse_a, server.sku.id);
+    let cross_warehouse = suggestion_id(server.warehouse_b, server.other_sku.id);
+    let denied_sku = suggestion_id(server.warehouse_a, server.other_sku.id);
+    let convert_body = |warehouse: WarehouseId, sku: SkuId, supplier: Uuid| {
+        json!({
+            "warehouse_id": warehouse,
+            "sku_id": sku,
+            "supplier_id": supplier,
+            "note": "采购申请草稿转换回归",
+            "converted_at": T7
+        })
+    };
+    let convert_path =
+        |suggestion: &str| format!("/api/v1/purchase-suggestions/{suggestion}/convert");
+    let balance_key = BalanceKey {
+        tenant_id: server.company.tenant_id,
+        organization_id: server.company.organization_id,
+        warehouse_id: server.warehouse_a,
+        location_id: Some(server.location_a),
+        sku_id: server.sku.id,
+        reel_id: None,
+        lot_code: None,
+        quality_status: "released".into(),
+    };
+    let balance_before = server.db.get_balance(&balance_key).await.unwrap().unwrap();
+    let orders_before = server
+        .purchase
+        .list_orders(server.company.tenant_id)
+        .await
+        .unwrap();
+    let finance_before = server
+        .db
+        .list_finance_documents(server.company.tenant_id)
+        .await
+        .unwrap();
+    let drafts_before = count_rows(&server, "SELECT COUNT(*) FROM purchase_request_drafts").await;
+    let keys_before = count_rows(&server, "SELECT COUNT(*) FROM idempotency_keys").await;
+    let conversion_audits_before = count_rows(
+        &server,
+        "SELECT COUNT(*) FROM audit_events WHERE action = 'purchase_suggestion.converted_to_draft'",
+    )
+    .await;
+
+    for (token, suggestion, warehouse, sku, key, expected) in [
+        (
+            &server.viewer_token,
+            &allowed,
+            server.warehouse_a,
+            server.sku.id,
+            "convert-viewer-denied",
+            403,
+        ),
+        (
+            &server.scoped_token,
+            &cross_warehouse,
+            server.warehouse_b,
+            server.other_sku.id,
+            "convert-cross-warehouse-denied",
+            403,
+        ),
+        (
+            &server.scoped_token,
+            &denied_sku,
+            server.warehouse_a,
+            server.other_sku.id,
+            "convert-sku-denied",
+            403,
+        ),
+        (
+            &server.manager_token,
+            &allowed,
+            server.warehouse_a,
+            server.other_sku.id,
+            "convert-dimension-mismatch",
+            404,
+        ),
+    ] {
+        let rejected = request(
+            &server,
+            "POST",
+            &convert_path(suggestion),
+            Some(token),
+            Some(key),
+            convert_body(warehouse, sku, server.supplier_id),
+        )
+        .await;
+        assert_eq!(rejected.status, expected, "{key}: {rejected:?}");
+    }
+
+    sqlx::query(
+        "CREATE TRIGGER force_purchase_conversion_audit_failure BEFORE INSERT ON audit_events \
+         WHEN NEW.action = 'purchase_suggestion.converted_to_draft' \
+         BEGIN SELECT RAISE(ABORT, 'forced purchase conversion audit failure'); END",
+    )
+    .execute(&server.pool)
+    .await
+    .unwrap();
+    let failed_conversion = request(
+        &server,
+        "POST",
+        &convert_path(&allowed),
+        Some(&server.manager_token),
+        Some("convert-atomic-retry"),
+        convert_body(server.warehouse_a, server.sku.id, server.supplier_id),
+    )
+    .await;
+    sqlx::query("DROP TRIGGER force_purchase_conversion_audit_failure")
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    assert_eq!(failed_conversion.status, 500, "{failed_conversion:?}");
+
+    // 失败调用连幂等声明、审计和草稿都必须回滚，建议仍可正常转换。
+    let unchanged = request(
+        &server,
+        "GET",
+        "/api/v1/purchase-suggestions",
+        Some(&server.manager_token),
+        None,
+        Value::Null,
+    )
+    .await;
+    assert_eq!(unchanged.body, suggestions.body);
+    assert_eq!(
+        count_rows(&server, "SELECT COUNT(*) FROM purchase_request_drafts").await,
+        drafts_before
+    );
+    assert_eq!(
+        count_rows(&server, "SELECT COUNT(*) FROM idempotency_keys").await,
+        keys_before,
+        "失败转换不得保留幂等声明"
+    );
+    assert_eq!(
+        count_rows(
+            &server,
+            "SELECT COUNT(*) FROM idempotency_keys WHERE key = 'convert-atomic-retry'",
+        )
+        .await,
+        0,
+        "失败转换必须回滚本次幂等 claim"
+    );
+    assert_eq!(
+        count_rows(
+            &server,
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger' AND name = 'force_purchase_conversion_audit_failure'",
+        )
+        .await,
+        0,
+        "故障注入触发器不得遗留"
+    );
+    assert_eq!(
+        count_rows(
+            &server,
+            "SELECT COUNT(*) FROM audit_events WHERE action = 'purchase_suggestion.converted_to_draft'",
+        )
+        .await,
+        conversion_audits_before
+    );
+    assert_eq!(
+        server.db.get_balance(&balance_key).await.unwrap().unwrap(),
+        balance_before,
+        "建议转换不得改变库存余额"
+    );
+    assert_eq!(
+        server
+            .purchase
+            .list_orders(server.company.tenant_id)
+            .await
+            .unwrap(),
+        orders_before
+    );
+    assert_eq!(
+        server
+            .db
+            .list_finance_documents(server.company.tenant_id)
+            .await
+            .unwrap(),
+        finance_before
+    );
+
+    // 同一键在失败后改为合法请求必须可重试，不能错误返回幂等冲突。
+    let converted = request(
+        &server,
+        "POST",
+        &convert_path(&allowed),
+        Some(&server.manager_token),
+        Some("convert-atomic-retry"),
+        convert_body(server.warehouse_a, server.sku.id, server.supplier_id),
+    )
+    .await;
+    assert_eq!(converted.status, 200, "{converted:?}");
+    assert_eq!(converted.body["source_suggestion_id"], allowed);
+    assert_eq!(converted.body["status"], "draft");
+    assert_eq!(
+        count_rows(&server, "SELECT COUNT(*) FROM purchase_request_drafts").await,
+        drafts_before + 1
+    );
+    assert_eq!(
+        count_rows(&server, "SELECT COUNT(*) FROM idempotency_keys").await,
+        keys_before + 1
+    );
+    assert_eq!(
+        count_rows(
+            &server,
+            "SELECT COUNT(*) FROM audit_events WHERE action = 'purchase_suggestion.converted_to_draft'",
+        )
+        .await,
+        conversion_audits_before + 1
+    );
+    let after = request(
+        &server,
+        "GET",
+        "/api/v1/purchase-suggestions",
+        Some(&server.manager_token),
+        None,
+        Value::Null,
+    )
+    .await;
+    let converted_row = after
+        .body
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"].as_str() == Some(&allowed))
+        .unwrap();
+    assert_eq!(converted_row["status"], "converted");
+    assert_eq!(converted_row["draft_id"], converted.body["id"]);
 }
 
 #[tokio::test]

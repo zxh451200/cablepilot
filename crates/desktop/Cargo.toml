@@ -13,6 +13,7 @@ build = "build.rs"
 async-trait.workspace = true
 cablepilot-core.workspace = true
 cablepilot-storage.workspace = true
+cablepilot-updater = { path = "../updater", version = "2.4.0" }
 directories.workspace = true
 hex.workspace = true
 gpui-kit = "0.7"
@@ -25,8 +26,9 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 sqlx.workspace = true
+tempfile.workspace = true
 time.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["fs"] }
 tracing.workspace = true
 uuid.workspace = true
 zip = { version = "0.6", default-features = false, features = ["deflate"] }
@@ -40,5 +42,4 @@ embed-resource = "=3.0.12"
 # Business 模式联调测试：直接复用服务端 router（内存 SQLite 当后端）。
 [dev-dependencies]
 axum.workspace = true
-cablepilot-server = { path = "../server" }
-tempfile.workspace = true
+cablepilot-server = { path = "../server", version = "2.4.0" }

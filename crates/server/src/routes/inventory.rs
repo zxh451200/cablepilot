@@ -13,13 +13,15 @@ use axum::Json;
 use cablepilot_core::domain::identity::{permission, AuthContext};
 use cablepilot_core::domain::ids::WarehouseId;
 use cablepilot_core::domain::location::{
-    ReelLocationMove, WarehouseLocation, WarehouseLocationId, WarehouseRack,
+    ReelLocationMove, WarehouseLocation, WarehouseLocationId, WarehouseRack, WarehouseZone,
+    WarehouseZoneId, WarehouseZoneType,
 };
 use cablepilot_core::domain::DomainError;
 use cablepilot_core::repository::Database;
 use cablepilot_core::services::location::{
     CreateReelLocationMoveCommand, CreateWarehouseLocationCommand, CreateWarehouseRackCommand,
-    PostReelLocationMoveCommand, ReelLocationMoveResult,
+    CreateWarehouseZoneCommand, PostReelLocationMoveCommand, ReelLocationMoveResult,
+    SetWarehouseZoneStatusCommand, UpdateWarehouseZoneCommand,
 };
 use cablepilot_core::AppError;
 use serde::Deserialize;
@@ -29,6 +31,34 @@ use uuid::Uuid;
 /// 货架、库位和移库单复用已存在的 warehouse 数据范围，避免引入核心授权目录之外的新资源。
 const WAREHOUSE_RESOURCE: &str = "warehouse";
 type SharedDatabase = Arc<dyn Database>;
+
+async fn require_zone_scope(
+    state: &AppState,
+    auth: &AuthContext,
+    database: &dyn Database,
+    warehouse_id: WarehouseId,
+    zone_id: WarehouseZoneId,
+) -> Result<WarehouseZone, ApiError> {
+    require_company_warehouse(state, auth, WAREHOUSE_RESOURCE, warehouse_id).await?;
+    let zone = database
+        .list_warehouse_zones(
+            state.company.tenant_id,
+            state.company.organization_id,
+            warehouse_id,
+        )
+        .await?
+        .into_iter()
+        .find(|zone| zone.id == zone_id)
+        .ok_or_else(|| AppError::NotFound(format!("区域 {zone_id}")))?;
+    require_object(
+        auth,
+        WAREHOUSE_RESOURCE,
+        state.company.organization_id,
+        Some(warehouse_id),
+        zone.id,
+    )?;
+    Ok(zone)
+}
 
 async fn require_rack_scope(
     state: &AppState,
@@ -136,7 +166,7 @@ fn move_error(error: AppError, posting: bool) -> ApiError {
             AppError::Conflict(detail).into()
         }
         AppError::Domain(DomainError::BalanceInvariant(detail)) => {
-            if posting {
+            if posting || detail.contains("版本") {
                 AppError::Conflict(detail).into()
             } else {
                 AppError::Validation(detail).into()
@@ -144,6 +174,152 @@ fn move_error(error: AppError, posting: bool) -> ApiError {
         }
         other => other.into(),
     }
+}
+
+/// GET /api/v1/warehouses/{warehouse_id}/zones
+pub async fn list_zones(
+    State(state): State<AppState>,
+    auth: Auth,
+    Path(warehouse_id): Path<WarehouseId>,
+) -> Result<Json<Vec<serde_json::Value>>, ApiError> {
+    auth.require(permission::INVENTORY_VIEW)?;
+    require_company_warehouse(&state, &auth.0, WAREHOUSE_RESOURCE, warehouse_id).await?;
+    let allows = |id: Uuid| {
+        auth.allows_object(
+            WAREHOUSE_RESOURCE,
+            state.company.organization_id,
+            Some(warehouse_id),
+            None,
+            &[],
+            id,
+        )
+    };
+    let trees = state
+        .inventory
+        .list_warehouse_zone_trees(
+            state.company.tenant_id,
+            state.company.organization_id,
+            warehouse_id,
+        )
+        .await?
+        .into_iter()
+        .filter(|tree| allows(tree.zone.id))
+        .map(|mut tree| {
+            tree.racks.retain(|rack| allows(rack.rack.id));
+            for rack in &mut tree.racks {
+                rack.locations.retain(|location| allows(location.id));
+            }
+            to_json(tree)
+        })
+        .collect::<Result<Vec<_>, ApiError>>()?;
+    Ok(Json(trees))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateZoneRequest {
+    code: String,
+    name: String,
+    zone_type: WarehouseZoneType,
+}
+
+/// POST /api/v1/warehouses/{warehouse_id}/zones
+pub async fn create_zone(
+    State(state): State<AppState>,
+    auth: Auth,
+    Path(warehouse_id): Path<WarehouseId>,
+    headers: HeaderMap,
+    Json(request): Json<CreateZoneRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    auth.require(permission::INVENTORY_ADJUST)?;
+    require_company_warehouse(&state, &auth.0, WAREHOUSE_RESOURCE, warehouse_id).await?;
+    let zone = state
+        .inventory
+        .create_warehouse_zone(CreateWarehouseZoneCommand {
+            tenant_id: state.company.tenant_id,
+            organization_id: state.company.organization_id,
+            warehouse_id,
+            code: request.code,
+            name: request.name,
+            zone_type: request.zone_type,
+            idempotency_key: idempotency_key(&headers)?,
+            actor_user_id: Some(auth.user_id),
+        })
+        .await
+        .map_err(|error| move_error(error, false))?;
+    Ok(Json(to_json(zone)?))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateZoneRequest {
+    name: String,
+    zone_type: WarehouseZoneType,
+    expected_version: i64,
+}
+
+/// PATCH /api/v1/warehouses/{warehouse_id}/zones/{zone_id}
+pub async fn update_zone(
+    State(state): State<AppState>,
+    auth: Auth,
+    Extension(database): Extension<SharedDatabase>,
+    Path((warehouse_id, zone_id)): Path<(WarehouseId, WarehouseZoneId)>,
+    headers: HeaderMap,
+    Json(request): Json<UpdateZoneRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    auth.require(permission::INVENTORY_ADJUST)?;
+    require_zone_scope(&state, &auth.0, database.as_ref(), warehouse_id, zone_id).await?;
+    let zone = state
+        .inventory
+        .update_warehouse_zone(UpdateWarehouseZoneCommand {
+            tenant_id: state.company.tenant_id,
+            organization_id: state.company.organization_id,
+            warehouse_id,
+            zone_id,
+            name: request.name,
+            zone_type: request.zone_type,
+            expected_version: request.expected_version,
+            idempotency_key: idempotency_key(&headers)?,
+            actor_user_id: Some(auth.user_id),
+        })
+        .await
+        .map_err(|error| move_error(error, false))?;
+    Ok(Json(to_json(zone)?))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ZoneStatusRequest {
+    is_active: bool,
+    expected_version: i64,
+}
+
+/// POST /api/v1/warehouses/{warehouse_id}/zones/{zone_id}/status
+pub async fn set_zone_status(
+    State(state): State<AppState>,
+    auth: Auth,
+    Extension(database): Extension<SharedDatabase>,
+    Path((warehouse_id, zone_id)): Path<(WarehouseId, WarehouseZoneId)>,
+    headers: HeaderMap,
+    Json(request): Json<ZoneStatusRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    auth.require(permission::INVENTORY_ADJUST)?;
+    require_zone_scope(&state, &auth.0, database.as_ref(), warehouse_id, zone_id).await?;
+    let zone = state
+        .inventory
+        .set_warehouse_zone_status(SetWarehouseZoneStatusCommand {
+            tenant_id: state.company.tenant_id,
+            organization_id: state.company.organization_id,
+            warehouse_id,
+            zone_id,
+            is_active: request.is_active,
+            expected_version: request.expected_version,
+            idempotency_key: idempotency_key(&headers)?,
+            actor_user_id: Some(auth.user_id),
+        })
+        .await
+        .map_err(|error| move_error(error, false))?;
+    Ok(Json(to_json(zone)?))
 }
 
 /// GET /api/v1/warehouses/{warehouse_id}/racks
@@ -181,6 +357,7 @@ pub async fn list_racks(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CreateRackRequest {
+    zone_id: WarehouseZoneId,
     code: String,
     name: String,
 }
@@ -189,18 +366,28 @@ pub struct CreateRackRequest {
 pub async fn create_rack(
     State(state): State<AppState>,
     auth: Auth,
+    Extension(database): Extension<SharedDatabase>,
     Path(warehouse_id): Path<WarehouseId>,
     headers: HeaderMap,
     Json(request): Json<CreateRackRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     auth.require(permission::INVENTORY_ADJUST)?;
     require_company_warehouse(&state, &auth.0, WAREHOUSE_RESOURCE, warehouse_id).await?;
+    require_zone_scope(
+        &state,
+        &auth.0,
+        database.as_ref(),
+        warehouse_id,
+        request.zone_id,
+    )
+    .await?;
     let rack = state
         .inventory
         .create_warehouse_rack(CreateWarehouseRackCommand {
             tenant_id: state.company.tenant_id,
             organization_id: state.company.organization_id,
             warehouse_id,
+            zone_id: request.zone_id,
             code: request.code,
             name: request.name,
             idempotency_key: idempotency_key(&headers)?,

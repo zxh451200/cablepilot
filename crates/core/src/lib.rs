@@ -5,6 +5,7 @@
 //! - `services`：业务用例（入库、零切、整盘出库、首次启动配置），桌面端和服务端都调用这里。
 
 pub mod ai;
+pub mod ai_control;
 pub mod ai_evaluation;
 pub mod ai_provider;
 pub mod domain;

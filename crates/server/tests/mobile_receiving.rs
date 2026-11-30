@@ -154,6 +154,7 @@ async fn spawn_server() -> TestServer {
             display_name: "引导管理员".into(),
             permissions: permission::ALL.iter().map(|p| p.to_string()).collect(),
             authorization: AuthorizationPolicy::unrestricted(),
+            team_ids: Vec::new(),
         },
     };
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

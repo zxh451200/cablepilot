@@ -179,12 +179,27 @@ $expectedAttachments = Assert-AttachmentManifest $Manifest $bundleRoot
 $listing = & $pgRestore.Source --list $resolvedBackup 2>&1
 if ($LASTEXITCODE -ne 0) { throw "Backup archive is unreadable: $($listing | Out-String)" }
 if (-not $AllowNonEmptyTarget) {
-    $tableCount = & $psql.Source --no-psqlrc --tuples-only --no-align --dbname $DatabaseUrl --command "SELECT count(*) FROM pg_tables WHERE schemaname NOT IN ('pg_catalog', 'information_schema');" 2>&1
+    $nonEmptySql = @'
+SELECT count(*) FROM (
+  SELECT n.nspname AS name FROM pg_namespace n
+    WHERE n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname <> 'public'
+  UNION ALL
+  SELECT c.relname::text FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+    WHERE n.nspname NOT IN ('pg_catalog', 'information_schema')
+  UNION ALL
+  SELECT p.proname::text FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+    WHERE n.nspname NOT IN ('pg_catalog', 'information_schema')
+  UNION ALL
+  SELECT t.typname::text FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace
+    WHERE n.nspname NOT IN ('pg_catalog', 'information_schema')
+) AS target_objects;
+'@
+    $targetObjectCount = & $psql.Source --no-psqlrc --tuples-only --no-align --dbname $DatabaseUrl --command $nonEmptySql 2>&1
     if ($LASTEXITCODE -ne 0) {
-        $safeOutput = ($tableCount | Out-String).Replace($DatabaseUrl, '[REDACTED]')
+        $safeOutput = ($targetObjectCount | Out-String).Replace($DatabaseUrl, '[REDACTED]')
         throw "Unable to inspect restore target: $safeOutput"
     }
-    if (($tableCount | Out-String).Trim() -ne '0') { throw 'Restore target is not empty; use a new isolated database.' }
+    if (($targetObjectCount | Out-String).Trim() -ne '0') { throw 'Restore target is not empty; use a new isolated database.' }
 }
 else {
     $scopeJson = & $psql.Source --no-psqlrc --tuples-only --no-align --dbname $DatabaseUrl --command "SELECT CASE WHEN to_regclass('public.organizations') IS NULL THEN '[]'::json ELSE COALESCE((SELECT json_agg(json_build_object('tenant_id', tenant_id::text, 'organization_id', organization_id::text)) FROM public.organizations), '[]'::json) END;" 2>&1
@@ -237,6 +252,12 @@ Write-Host "ATTACHMENTS=$resolvedAttachmentTarget"
 Write-Host 'Attachment metadata, object set, sizes and SHA-256 hashes were verified before publication.'
 }
 catch {
-    if (Test-Path -LiteralPath $tempAttachmentTarget) { Remove-Item -LiteralPath $tempAttachmentTarget -Recurse -Force }
+    if (Test-Path -LiteralPath $tempAttachmentTarget) {
+        $stagingInfo = Get-Item -LiteralPath $tempAttachmentTarget -Force
+        if ($stagingInfo.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+            throw 'Refusing to recursively clean a replaced attachment staging link.'
+        }
+        Remove-Item -LiteralPath $tempAttachmentTarget -Recurse -Force
+    }
     throw
 }

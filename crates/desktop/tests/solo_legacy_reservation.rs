@@ -54,6 +54,7 @@ async fn solo_legacy_reservation_uses_core_service_and_records_local_actor() {
         .reel;
     let create_order = || CreateSalesOrderInput {
         customer_id: customer.id,
+        team_id: None,
         lines: vec![CreateSalesOrderLineInput {
             sku_id: sku.id,
             ordered_qty: d("20"),

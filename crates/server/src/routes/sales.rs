@@ -1,8 +1,8 @@
 use crate::auth::{idempotency_key, Auth};
 use crate::error::ApiError;
 use crate::routes::{
-    redact_document_sensitive, redact_fields, require_company_warehouse, require_object,
-    require_reel_scope, to_json,
+    redact_document_sensitive, redact_fields, require_company_warehouse, require_reel_scope,
+    to_json,
 };
 use crate::state::AppState;
 use axum::extract::{Path, Query, State};
@@ -27,6 +27,94 @@ fn require_quote_manage(auth: &AuthContext) -> Result<(), ApiError> {
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
+fn require_sales_object(
+    auth: &AuthContext,
+    resource: &str,
+    organization_id: cablepilot_core::domain::ids::OrganizationId,
+    warehouse_id: cablepilot_core::domain::ids::WarehouseId,
+    owner_user_id: Option<Uuid>,
+    team_id: Option<Uuid>,
+    object_id: Uuid,
+    write: bool,
+) -> Result<(), ApiError> {
+    let team_ids: Vec<String> = team_id.into_iter().map(|id| id.to_string()).collect();
+    let allowed = if write {
+        auth.allows_write_object_with_team(
+            resource,
+            organization_id,
+            Some(warehouse_id),
+            owner_user_id,
+            team_id,
+            object_id,
+        )
+    } else {
+        auth.allows_object(
+            resource,
+            organization_id,
+            Some(warehouse_id),
+            owner_user_id,
+            &team_ids,
+            object_id,
+        )
+    };
+    if allowed {
+        Ok(())
+    } else {
+        Err(AppError::Forbidden(format!("当前授权范围不含 {resource} 对象 {object_id}")).into())
+    }
+}
+
+/// 新单据没有已存在的 Explicit 对象 ID；用请求 ID 做范围判定，确保 Owner/Team
+/// 与仓库/组织允许规则在写入前按交集生效，而不是创建后再补检查。
+fn require_sales_create_scope(
+    auth: &AuthContext,
+    resource: &str,
+    organization_id: cablepilot_core::domain::ids::OrganizationId,
+    warehouse_id: Uuid,
+    team_id: Option<Uuid>,
+) -> Result<(), ApiError> {
+    let object_id = Uuid::new_v4();
+    if auth.allows_write_object_with_team(
+        resource,
+        organization_id,
+        Some(warehouse_id),
+        Some(auth.user_id),
+        team_id,
+        object_id,
+    ) {
+        Ok(())
+    } else {
+        Err(AppError::Forbidden(format!("当前授权范围不允许创建 {resource}")).into())
+    }
+}
+
+async fn require_sales_create_warehouse(
+    s: &AppState,
+    auth: &AuthContext,
+    resource: &str,
+    warehouse_id: Uuid,
+    team_id: Option<Uuid>,
+) -> Result<(), ApiError> {
+    let warehouse = s
+        .setup
+        .warehouses(s.company.tenant_id)
+        .await?
+        .into_iter()
+        .find(|warehouse| warehouse.id == warehouse_id)
+        .ok_or_else(|| AppError::NotFound(format!("仓库 {warehouse_id}")))?;
+    if warehouse.organization_id != s.company.organization_id {
+        return Err(AppError::NotFound(format!("仓库 {warehouse_id}")).into());
+    }
+    require_sales_create_scope(
+        auth,
+        resource,
+        s.company.organization_id,
+        warehouse_id,
+        team_id,
+    )
+}
+
 async fn require_quote_scope(
     s: &AppState,
     auth: &AuthContext,
@@ -44,12 +132,34 @@ async fn require_quote_scope(
     if quote.organization_id != s.company.organization_id {
         return Err(AppError::NotFound(format!("销售报价 {quote_id}")).into());
     }
-    require_object(
+    require_sales_object(
         auth,
         "sales_quote",
         s.company.organization_id,
-        Some(quote.warehouse_id),
+        quote.warehouse_id,
+        quote.owner_user_id,
+        quote.team_id,
         quote.id,
+        false,
+    )?;
+    Ok(quote)
+}
+
+async fn require_quote_write_scope(
+    s: &AppState,
+    auth: &AuthContext,
+    quote_id: Uuid,
+) -> Result<SalesQuote, ApiError> {
+    let quote = require_quote_scope(s, auth, quote_id).await?;
+    require_sales_object(
+        auth,
+        "sales_quote",
+        s.company.organization_id,
+        quote.warehouse_id,
+        quote.owner_user_id,
+        quote.team_id,
+        quote.id,
+        true,
     )?;
     Ok(quote)
 }
@@ -69,12 +179,34 @@ async fn require_order_scope(
     if order.0.organization_id != s.company.organization_id {
         return Err(AppError::NotFound(format!("销售订单 {order_id}")).into());
     }
-    require_object(
+    require_sales_object(
         auth,
         "sales_order",
         s.company.organization_id,
-        Some(order.0.warehouse_id),
+        order.0.warehouse_id,
+        order.0.owner_user_id,
+        order.0.team_id,
         order.0.id,
+        false,
+    )?;
+    Ok(order)
+}
+
+async fn require_order_write_scope(
+    s: &AppState,
+    auth: &AuthContext,
+    order_id: Uuid,
+) -> Result<(SalesOrder, Vec<SalesOrderLine>), ApiError> {
+    let order = require_order_scope(s, auth, order_id).await?;
+    require_sales_object(
+        auth,
+        "sales_order",
+        s.company.organization_id,
+        order.0.warehouse_id,
+        order.0.owner_user_id,
+        order.0.team_id,
+        order.0.id,
+        true,
     )?;
     Ok(order)
 }
@@ -83,6 +215,23 @@ async fn require_return_scope(
     s: &AppState,
     auth: &AuthContext,
     return_id: Uuid,
+) -> Result<(SalesReturn, Vec<SalesReturnLine>), ApiError> {
+    require_return_scope_inner(s, auth, return_id, false).await
+}
+
+async fn require_return_write_scope(
+    s: &AppState,
+    auth: &AuthContext,
+    return_id: Uuid,
+) -> Result<(SalesReturn, Vec<SalesReturnLine>), ApiError> {
+    require_return_scope_inner(s, auth, return_id, true).await
+}
+
+async fn require_return_scope_inner(
+    s: &AppState,
+    auth: &AuthContext,
+    return_id: Uuid,
+    write: bool,
 ) -> Result<(SalesReturn, Vec<SalesReturnLine>), ApiError> {
     let returned = s
         .sales
@@ -94,13 +243,35 @@ async fn require_return_scope(
     if returned.0.organization_id != s.company.organization_id {
         return Err(AppError::NotFound(format!("销售退货 {return_id}")).into());
     }
-    require_object(
-        auth,
-        "sales_return",
-        s.company.organization_id,
-        Some(returned.0.warehouse_id),
-        returned.0.id,
-    )?;
+    if returned.1.is_empty() {
+        require_sales_object(
+            auth,
+            "sales_return",
+            s.company.organization_id,
+            returned.0.warehouse_id,
+            None,
+            None,
+            returned.0.id,
+            write,
+        )?;
+    }
+    for line in &returned.1 {
+        let order = if write {
+            require_order_write_scope(s, auth, line.sales_order_id).await?
+        } else {
+            require_order_scope(s, auth, line.sales_order_id).await?
+        };
+        require_sales_object(
+            auth,
+            "sales_return",
+            s.company.organization_id,
+            returned.0.warehouse_id,
+            order.0.owner_user_id,
+            order.0.team_id,
+            returned.0.id,
+            write,
+        )?;
+    }
     Ok(returned)
 }
 
@@ -110,7 +281,7 @@ async fn require_reservation_scope(
     order_id: Uuid,
     reservation_id: Uuid,
 ) -> Result<StockReservation, ApiError> {
-    require_order_scope(s, auth, order_id).await?;
+    require_order_write_scope(s, auth, order_id).await?;
     let reservation = s
         .sales
         .list_order_reservations(s.company.tenant_id, order_id)
@@ -123,20 +294,22 @@ async fn require_reservation_scope(
     {
         return Err(AppError::NotFound(format!("销售订单预留 {reservation_id}")).into());
     }
-    require_object(
-        auth,
-        "sales_order",
-        s.company.organization_id,
-        Some(reservation.warehouse_id),
-        order_id,
-    )?;
     Ok(reservation)
 }
 
-async fn require_delivery_line_scope(
+async fn require_delivery_line_write_scope(
     s: &AppState,
     auth: &AuthContext,
     delivery_line_id: Uuid,
+) -> Result<(SalesDelivery, SalesDeliveryLine), ApiError> {
+    require_delivery_line_scope_inner(s, auth, delivery_line_id, true).await
+}
+
+async fn require_delivery_line_scope_inner(
+    s: &AppState,
+    auth: &AuthContext,
+    delivery_line_id: Uuid,
+    write: bool,
 ) -> Result<(SalesDelivery, SalesDeliveryLine), ApiError> {
     let (delivery, lines) = s
         .sales
@@ -148,14 +321,21 @@ async fn require_delivery_line_scope(
     if delivery.organization_id != s.company.organization_id {
         return Err(AppError::NotFound(format!("销售交付明细 {delivery_line_id}")).into());
     }
-    require_object(
+    let order = if write {
+        require_order_write_scope(s, auth, delivery.sales_order_id).await?
+    } else {
+        require_order_scope(s, auth, delivery.sales_order_id).await?
+    };
+    require_sales_object(
         auth,
         "sales_delivery",
         s.company.organization_id,
-        Some(delivery.warehouse_id),
+        delivery.warehouse_id,
+        order.0.owner_user_id,
+        order.0.team_id,
         delivery.id,
+        write,
     )?;
-    require_order_scope(s, auth, delivery.sales_order_id).await?;
     let line = lines
         .into_iter()
         .find(|line| line.id == delivery_line_id)
@@ -190,8 +370,12 @@ pub async fn list_quotes(
                     "sales_quote",
                     s.company.organization_id,
                     Some(quote.warehouse_id),
-                    None,
-                    &[],
+                    quote.owner_user_id,
+                    &quote
+                        .team_id
+                        .map(|id| id.to_string())
+                        .into_iter()
+                        .collect::<Vec<_>>(),
                     quote.id,
                 )
         })
@@ -204,6 +388,7 @@ pub async fn list_quotes(
 pub struct CreateQuoteRequest {
     customer_id: Uuid,
     warehouse_id: Uuid,
+    team_id: Option<Uuid>,
     valid_until: Option<String>,
     note: Option<String>,
     lines: Vec<CreateQuoteLine>,
@@ -223,7 +408,7 @@ pub async fn create_quote(
     Json(req): Json<CreateQuoteRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     require_quote_manage(&auth)?;
-    require_company_warehouse(&s, &auth, "sales_quote", req.warehouse_id).await?;
+    require_sales_create_warehouse(&s, &auth, "sales_quote", req.warehouse_id, req.team_id).await?;
     let lines = req
         .lines
         .into_iter()
@@ -236,7 +421,7 @@ pub async fn create_quote(
     let quote = s
         .sales
         .quote_service()
-        .create_quote(
+        .create_quote_with_actor(
             s.company.tenant_id,
             s.company.organization_id,
             req.customer_id,
@@ -244,6 +429,8 @@ pub async fn create_quote(
             lines,
             req.valid_until,
             req.note,
+            Some(auth.user_id),
+            req.team_id,
         )
         .await?;
     Ok(Json(sales_json(quote, &auth)?))
@@ -262,7 +449,7 @@ pub async fn submit_quote(
     Json(req): Json<QuoteActionRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     require_quote_manage(&auth)?;
-    require_quote_scope(&s, &auth, quote_id).await?;
+    require_quote_write_scope(&s, &auth, quote_id).await?;
     Ok(Json(sales_json(
         s.sales
             .quote_service()
@@ -285,7 +472,7 @@ pub async fn approve_quote(
     Json(req): Json<QuoteActionRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     require_sales_approval(&auth, "sales.quote.approve")?;
-    require_quote_scope(&s, &auth, quote_id).await?;
+    require_quote_write_scope(&s, &auth, quote_id).await?;
     Ok(Json(sales_json(
         s.sales
             .quote_service()
@@ -309,7 +496,7 @@ pub async fn reject_quote_approval(
     Json(req): Json<QuoteActionRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     require_sales_approval(&auth, "sales.quote.approve")?;
-    require_quote_scope(&s, &auth, quote_id).await?;
+    require_quote_write_scope(&s, &auth, quote_id).await?;
     Ok(Json(sales_json(
         s.sales
             .quote_service()
@@ -332,7 +519,7 @@ pub async fn send_quote(
     Json(req): Json<QuoteActionRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     require_quote_manage(&auth)?;
-    require_quote_scope(&s, &auth, quote_id).await?;
+    require_quote_write_scope(&s, &auth, quote_id).await?;
     Ok(Json(sales_json(
         s.sales
             .quote_service()
@@ -350,7 +537,7 @@ pub async fn accept_quote(
     Json(req): Json<QuoteActionRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     require_quote_manage(&auth)?;
-    require_quote_scope(&s, &auth, quote_id).await?;
+    require_quote_write_scope(&s, &auth, quote_id).await?;
     Ok(Json(sales_json(
         s.sales
             .quote_service()
@@ -373,7 +560,7 @@ pub async fn reject_quote(
     Json(req): Json<QuoteActionRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     require_quote_manage(&auth)?;
-    require_quote_scope(&s, &auth, quote_id).await?;
+    require_quote_write_scope(&s, &auth, quote_id).await?;
     Ok(Json(sales_json(
         s.sales
             .quote_service()
@@ -396,7 +583,7 @@ pub async fn convert_quote_to_order(
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     require_quote_manage(&auth)?;
-    require_quote_scope(&s, &auth, quote_id).await?;
+    require_quote_write_scope(&s, &auth, quote_id).await?;
     let key = idempotency_key(&headers)?;
     Ok(Json(sales_json(
         s.sales
@@ -424,8 +611,12 @@ pub async fn list_orders(
                     "sales_order",
                     s.company.organization_id,
                     Some(order.warehouse_id),
-                    None,
-                    &[],
+                    order.owner_user_id,
+                    &order
+                        .team_id
+                        .map(|id| id.to_string())
+                        .into_iter()
+                        .collect::<Vec<_>>(),
                     order.id,
                 )
         })
@@ -438,6 +629,7 @@ pub async fn list_orders(
 pub struct CreateOrderRequest {
     customer_id: Uuid,
     warehouse_id: Uuid,
+    team_id: Option<Uuid>,
     note: Option<String>,
     lines: Vec<CreateOrderLine>,
 }
@@ -456,7 +648,7 @@ pub async fn create_order(
     Json(req): Json<CreateOrderRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     auth.require(permission::SALES_MANAGE)?;
-    require_company_warehouse(&s, &auth, "sales_order", req.warehouse_id).await?;
+    require_sales_create_warehouse(&s, &auth, "sales_order", req.warehouse_id, req.team_id).await?;
     let lines = req
         .lines
         .into_iter()
@@ -468,13 +660,15 @@ pub async fn create_order(
         .collect();
     let order = s
         .sales
-        .create_order(
+        .create_order_with_actor(
             s.company.tenant_id,
             s.company.organization_id,
             req.customer_id,
             req.warehouse_id,
             lines,
             req.note,
+            Some(auth.user_id),
+            req.team_id,
         )
         .await?;
     Ok(Json(sales_json(order, &auth)?))
@@ -507,7 +701,7 @@ pub async fn approve_order(
     Json(req): Json<OrderActionRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     require_sales_approval(&auth, "sales.order.approve")?;
-    require_order_scope(&s, &auth, order_id).await?;
+    require_order_write_scope(&s, &auth, order_id).await?;
     Ok(Json(sales_json(
         s.sales
             .approve_order(s.company.tenant_id, order_id, req.expected_version)
@@ -524,7 +718,7 @@ pub async fn reject_order_approval(
     Json(req): Json<OrderActionRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     require_sales_approval(&auth, "sales.order.approve")?;
-    require_order_scope(&s, &auth, order_id).await?;
+    require_order_write_scope(&s, &auth, order_id).await?;
     Ok(Json(sales_json(
         s.sales
             .reject_order_approval(s.company.tenant_id, order_id, req.expected_version)
@@ -541,7 +735,7 @@ pub async fn confirm_order(
     Json(req): Json<OrderActionRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     auth.require(permission::SALES_MANAGE)?;
-    require_order_scope(&s, &auth, order_id).await?;
+    require_order_write_scope(&s, &auth, order_id).await?;
     Ok(Json(sales_json(
         s.sales
             .confirm_order(s.company.tenant_id, order_id, req.expected_version)
@@ -564,7 +758,7 @@ pub async fn cancel_order(
     Json(req): Json<OrderClosureRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     auth.require(permission::SALES_MANAGE)?;
-    require_order_scope(&s, &auth, order_id).await?;
+    require_order_write_scope(&s, &auth, order_id).await?;
     Ok(Json(sales_json(
         s.sales
             .cancel_order_with_actor(
@@ -587,7 +781,7 @@ pub async fn close_order(
     Json(req): Json<OrderClosureRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     auth.require(permission::SALES_MANAGE)?;
-    require_order_scope(&s, &auth, order_id).await?;
+    require_order_write_scope(&s, &auth, order_id).await?;
     Ok(Json(sales_json(
         s.sales
             .close_order_with_actor(
@@ -619,7 +813,7 @@ pub async fn reserve_order_line(
     Json(req): Json<ReserveOrderLineRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     auth.require(permission::SALES_MANAGE)?;
-    let order = require_order_scope(&s, &auth, order_id).await?;
+    let order = require_order_write_scope(&s, &auth, order_id).await?;
     if !order
         .1
         .iter()
@@ -689,7 +883,7 @@ pub async fn list_order_reservations(
     Path(order_id): Path<Uuid>,
 ) -> Result<Json<Vec<serde_json::Value>>, ApiError> {
     auth.require(permission::SALES_MANAGE)?;
-    require_order_scope(&s, &auth, order_id).await?;
+    let order = require_order_scope(&s, &auth, order_id).await?;
     let reservations = s
         .sales
         .list_order_reservations(s.company.tenant_id, order_id)
@@ -702,9 +896,14 @@ pub async fn list_order_reservations(
                     "sales_order",
                     s.company.organization_id,
                     Some(reservation.warehouse_id),
-                    None,
-                    &[],
-                    reservation.source_document_id,
+                    order.0.owner_user_id,
+                    &order
+                        .0
+                        .team_id
+                        .map(|id| id.to_string())
+                        .into_iter()
+                        .collect::<Vec<_>>(),
+                    order.0.id,
                 )
         })
         .map(|reservation| sales_json(reservation, &auth))
@@ -718,25 +917,51 @@ pub async fn list_returns(
     auth: Auth,
 ) -> Result<Json<Vec<serde_json::Value>>, ApiError> {
     auth.require(permission::SALES_MANAGE)?;
-    let returns = s
-        .sales
-        .list_returns(s.company.tenant_id)
-        .await?
-        .into_iter()
-        .filter(|(returned, _)| {
-            returned.organization_id == s.company.organization_id
-                && auth.allows_object(
-                    "sales_return",
-                    s.company.organization_id,
-                    Some(returned.warehouse_id),
-                    None,
-                    &[],
-                    returned.id,
-                )
-        })
-        .map(|(returned, lines)| sales_json((returned, lines), &auth))
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(Json(returns))
+    let returns = s.sales.list_returns(s.company.tenant_id).await?;
+    let mut visible = Vec::new();
+    for (returned, lines) in returns {
+        if returned.organization_id != s.company.organization_id {
+            continue;
+        }
+        let mut allowed = true;
+        for line in &lines {
+            let Ok(order) = require_order_scope(&s, &auth, line.sales_order_id).await else {
+                allowed = false;
+                break;
+            };
+            if auth.allows_object(
+                "sales_return",
+                s.company.organization_id,
+                Some(returned.warehouse_id),
+                order.0.owner_user_id,
+                &order
+                    .0
+                    .team_id
+                    .map(|id| id.to_string())
+                    .into_iter()
+                    .collect::<Vec<_>>(),
+                returned.id,
+            ) {
+                continue;
+            }
+            allowed = false;
+            break;
+        }
+        if allowed && lines.is_empty() {
+            allowed = auth.allows_object(
+                "sales_return",
+                s.company.organization_id,
+                Some(returned.warehouse_id),
+                None,
+                &[],
+                returned.id,
+            );
+        }
+        if allowed {
+            visible.push(sales_json((returned, lines), &auth)?);
+        }
+    }
+    Ok(Json(visible))
 }
 
 #[derive(Deserialize)]
@@ -773,7 +998,7 @@ pub async fn create_return(
     auth.require(permission::SALES_MANAGE)?;
     require_company_warehouse(&s, &auth, "sales_return", req.warehouse_id).await?;
     for line in &req.lines {
-        require_delivery_line_scope(&s, &auth, line.delivery_line_id).await?;
+        require_delivery_line_write_scope(&s, &auth, line.delivery_line_id).await?;
     }
     let lines = req.lines.into_iter().map(Into::into).collect();
     let returned = s
@@ -820,22 +1045,32 @@ pub async fn list_deliveries(
     let deliveries = s
         .sales
         .list_deliveries(s.company.tenant_id, query.sales_order_id)
-        .await?
-        .into_iter()
-        .filter(|(delivery, _)| {
-            delivery.organization_id == s.company.organization_id
-                && auth.allows_object(
-                    "sales_delivery",
-                    s.company.organization_id,
-                    Some(delivery.warehouse_id),
-                    None,
-                    &[],
-                    delivery.id,
-                )
-        })
-        .map(|(delivery, lines)| sales_json((delivery, lines), &auth))
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(Json(deliveries))
+        .await?;
+    let mut visible = Vec::new();
+    for (delivery, lines) in deliveries {
+        if delivery.organization_id != s.company.organization_id {
+            continue;
+        }
+        let Ok(order) = require_order_scope(&s, &auth, delivery.sales_order_id).await else {
+            continue;
+        };
+        if auth.allows_object(
+            "sales_delivery",
+            s.company.organization_id,
+            Some(delivery.warehouse_id),
+            order.0.owner_user_id,
+            &order
+                .0
+                .team_id
+                .map(|id| id.to_string())
+                .into_iter()
+                .collect::<Vec<_>>(),
+            delivery.id,
+        ) {
+            visible.push(sales_json((delivery, lines), &auth)?);
+        }
+    }
+    Ok(Json(visible))
 }
 
 #[derive(Deserialize)]
@@ -851,7 +1086,7 @@ pub async fn approve_return(
     Json(req): Json<ReturnActionRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     require_sales_approval(&auth, "sales.return.approve")?;
-    require_return_scope(&s, &auth, return_id).await?;
+    require_return_write_scope(&s, &auth, return_id).await?;
     let returned = s
         .sales
         .approve_return_with_actor(
@@ -878,7 +1113,7 @@ pub async fn reject_return(
     Json(req): Json<RejectReturnRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     require_sales_approval(&auth, "sales.return.reject")?;
-    require_return_scope(&s, &auth, return_id).await?;
+    require_return_write_scope(&s, &auth, return_id).await?;
     let returned = s
         .sales
         .reject_return_with_actor(
@@ -901,7 +1136,7 @@ pub async fn post_return(
     Json(req): Json<ReturnActionRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     require_sales_approval(&auth, "sales.return.post")?;
-    require_return_scope(&s, &auth, return_id).await?;
+    require_return_write_scope(&s, &auth, return_id).await?;
     let key = idempotency_key(&headers)?;
     let returned = s
         .sales
@@ -930,7 +1165,7 @@ pub async fn cancel_return(
     Json(req): Json<CancelReturnRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     auth.require(permission::SALES_MANAGE)?;
-    require_return_scope(&s, &auth, return_id).await?;
+    require_return_write_scope(&s, &auth, return_id).await?;
     let returned = s
         .sales
         .cancel_return_with_actor(
@@ -966,7 +1201,7 @@ pub async fn deliver_line(
     Json(req): Json<DeliverRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     auth.require(permission::SALES_MANAGE)?;
-    let order = require_order_scope(&s, &auth, order_id).await?;
+    let order = require_order_write_scope(&s, &auth, order_id).await?;
     if !order
         .1
         .iter()
@@ -1031,6 +1266,7 @@ mod tests {
             display_name: "测试用户".into(),
             permissions: permissions.iter().map(|p| (*p).to_string()).collect(),
             authorization: cablepilot_core::domain::identity::AuthorizationPolicy::unrestricted(),
+            team_ids: Vec::new(),
         }
     }
 

@@ -377,6 +377,28 @@ impl InventoryService {
                 return Err(AppError::Validation("库位不属于盘号所在仓库".into()));
             }
             location.ensure_active()?;
+            let rack = tx
+                .get_warehouse_rack(
+                    cmd.tenant_id,
+                    cmd.organization_id,
+                    cmd.warehouse_id,
+                    location.rack_id,
+                )
+                .await?
+                .ok_or_else(|| AppError::NotFound(format!("货架 {}", location.rack_id)))?;
+            location.validate_rack(&rack)?;
+            if let Some(zone_id) = location.zone_id {
+                let zone = tx
+                    .get_warehouse_zone(
+                        cmd.tenant_id,
+                        cmd.organization_id,
+                        cmd.warehouse_id,
+                        zone_id,
+                    )
+                    .await?
+                    .ok_or_else(|| AppError::NotFound(format!("区域 {zone_id}")))?;
+                location.ensure_zone_active(Some(&zone))?;
+            }
         }
         let sku = match tx.get_sku(cmd.tenant_id, cmd.sku_id).await? {
             Some(sku) => sku,

@@ -1375,6 +1375,7 @@ mod tests {
                         .map(|item| item.to_string())
                         .collect(),
                     authorization: AuthorizationPolicy::unrestricted(),
+                    team_ids: Vec::new(),
                 },
                 content: content.to_vec(),
             },

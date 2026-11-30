@@ -5,6 +5,7 @@ members = [
     "crates/storage",
     "crates/server",
     "crates/desktop",
+    "crates/updater",
 ]
 # `cargo build` / `cargo test` 默认不编译桌面端（GPUI 需要图形环境的系统库）。
 # 编译桌面端：cargo run -p cablepilot-desktop
@@ -12,6 +13,7 @@ default-members = [
     "crates/core",
     "crates/storage",
     "crates/server",
+    "crates/updater",
 ]
 
 [workspace.package]
@@ -22,8 +24,8 @@ license = "UNLICENSED"
 publish = false
 
 [workspace.dependencies]
-cablepilot-core = { path = "crates/core" }
-cablepilot-storage = { path = "crates/storage" }
+cablepilot-core = { path = "crates/core", version = "2.4.0" }
+cablepilot-storage = { path = "crates/storage", version = "2.4.0" }
 
 anyhow = "1"
 async-trait = "0.1"
@@ -45,4 +47,4 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 tower-http = "0.6"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-uuid = { version = "1", features = ["v7", "serde"] }
+uuid = { version = "1", features = ["v4", "v7", "serde"] }

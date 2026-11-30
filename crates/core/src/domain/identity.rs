@@ -3,7 +3,7 @@
 //! 权限点是固定的字符串常量（`permission::` 前缀），服务端路由按它做检查；
 //! 角色是权限点的集合。默认角色目录见 [`DEFAULT_ROLES`]。
 
-use crate::domain::ids::{new_id, RoleId, TenantId, UserId};
+use crate::domain::ids::{new_id, RoleId, TeamId, TenantId, UserId};
 use serde::{Deserialize, Serialize};
 
 /// 权限点常量（规格 26.2 命名规则：`模块.资源.动作`）。
@@ -319,6 +319,83 @@ pub struct RoleUpdate {
     pub permissions: Vec<String>,
 }
 
+/// 租户内团队；编码在租户内唯一。成员替换会递增版本并撤销受影响会话。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Team {
+    pub id: TeamId,
+    pub tenant_id: TenantId,
+    pub team_code: String,
+    pub team_name: String,
+    pub status: TeamStatus,
+    pub member_user_ids: Vec<UserId>,
+    pub version: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TeamStatus {
+    Active,
+    Inactive,
+}
+
+impl TeamStatus {
+    pub fn as_code(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Inactive => "inactive",
+        }
+    }
+
+    pub fn from_code(code: &str) -> Option<Self> {
+        match code {
+            "active" => Some(Self::Active),
+            "inactive" => Some(Self::Inactive),
+            _ => None,
+        }
+    }
+}
+
+/// 持久化的租户团队成员关系。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TeamMember {
+    pub tenant_id: TenantId,
+    pub team_id: TeamId,
+    pub user_id: UserId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NewTeam {
+    pub team_code: String,
+    pub team_name: String,
+}
+
+impl NewTeam {
+    pub fn validate(&self) -> Result<(), crate::AppError> {
+        validate_team_code(&self.team_code)?;
+        if self.team_name.trim().is_empty() || self.team_name.trim().chars().count() > 120 {
+            return Err(crate::AppError::Validation(
+                "团队名称不能为空且不能超过 120 个字符".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn validate_team_code(code: &str) -> Result<(), crate::AppError> {
+    let code = code.trim();
+    if code.is_empty()
+        || code.chars().count() > 40
+        || !code
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
+    {
+        return Err(crate::AppError::Validation(
+            "团队编码只能包含字母、数字、点、下划线和连字符，且不能超过 40 个字符".into(),
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ScopeType {
@@ -420,6 +497,7 @@ pub const AUTHORIZATION_RESOURCES: &[&str] = &[
     "warehouse",
     "sku",
     "reel",
+    "reel_asset",
     "partner",
     "purchase_order",
     "goods_receipt",
@@ -645,6 +723,49 @@ impl AuthorizationPolicy {
         )
     }
 
+    /// 写入使用更严格约束：先应用读取并集与拒绝优先，再要求所有已匹配的
+    /// 非租户允许范围同时命中，避免“负责人或团队”在写操作中被拓宽为并集。
+    #[allow(clippy::too_many_arguments)]
+    pub fn allows_write_object(
+        &self,
+        actor_user_id: UserId,
+        resource: &str,
+        organization_id: crate::domain::ids::OrganizationId,
+        warehouse_id: Option<crate::domain::ids::WarehouseId>,
+        owner_user_id: Option<UserId>,
+        team_ids: &[String],
+        object_id: uuid::Uuid,
+    ) -> bool {
+        if !self.allows_object(
+            actor_user_id,
+            resource,
+            organization_id,
+            warehouse_id,
+            owner_user_id,
+            team_ids,
+            object_id,
+        ) {
+            return false;
+        }
+        self.data_scopes.iter().all(|rule| {
+            if !Self::resource_matches(rule, resource)
+                || rule.effect != AccessEffect::Allow
+                || rule.scope_type == ScopeType::Tenant
+            {
+                return true;
+            }
+            Self::scope_matches(
+                rule,
+                actor_user_id,
+                Some(organization_id),
+                warehouse_id,
+                owner_user_id,
+                team_ids,
+                Some(object_id),
+            )
+        })
+    }
+
     pub fn validate(&self) -> Result<(), crate::AppError> {
         for rule in &self.data_scopes {
             if !AUTHORIZATION_RESOURCES.contains(&rule.resource.as_str()) {
@@ -717,6 +838,9 @@ pub struct AuthContext {
     pub permissions: Vec<String>,
     #[serde(default)]
     pub authorization: AuthorizationPolicy,
+    /// 当前租户内活跃团队的有效成员关系；仅由认证仓储加载。
+    #[serde(default)]
+    pub team_ids: Vec<TeamId>,
 }
 
 impl AuthContext {
@@ -769,6 +893,53 @@ impl AuthContext {
             warehouse_id,
             owner_user_id,
             team_ids,
+            object_id,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn allows_write_object(
+        &self,
+        resource: &str,
+        organization_id: crate::domain::ids::OrganizationId,
+        warehouse_id: Option<crate::domain::ids::WarehouseId>,
+        owner_user_id: Option<UserId>,
+        object_id: uuid::Uuid,
+    ) -> bool {
+        self.allows_write_object_with_team(
+            resource,
+            organization_id,
+            warehouse_id,
+            owner_user_id,
+            None,
+            object_id,
+        )
+    }
+
+    /// 与读取不同，团队写范围必须同时命中对象团队和操作人的有效团队成员关系。
+    /// 这样可以避免操作人同属多个团队时，仅凭其中一个团队写入另一团队的单据。
+    #[allow(clippy::too_many_arguments)]
+    pub fn allows_write_object_with_team(
+        &self,
+        resource: &str,
+        organization_id: crate::domain::ids::OrganizationId,
+        warehouse_id: Option<crate::domain::ids::WarehouseId>,
+        owner_user_id: Option<UserId>,
+        object_team_id: Option<TeamId>,
+        object_id: uuid::Uuid,
+    ) -> bool {
+        let team_ids: Vec<String> = object_team_id
+            .filter(|team_id| self.team_ids.contains(team_id))
+            .into_iter()
+            .map(|team_id| team_id.to_string())
+            .collect();
+        self.authorization.allows_write_object(
+            self.user_id,
+            resource,
+            organization_id,
+            warehouse_id,
+            owner_user_id,
+            &team_ids,
             object_id,
         )
     }

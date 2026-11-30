@@ -34,6 +34,12 @@ async fn location_storage_and_relocation_rollback_on_disk() {
 }
 
 #[tokio::test]
+async fn warehouse_zone_storage_contract_in_memory() {
+    let db = SqliteDatabase::open_in_memory().await.unwrap();
+    common::warehouse_zone_storage_contract(Arc::new(db)).await;
+}
+
+#[tokio::test]
 async fn reel_event_location_scope_allows_valid_null_sides_on_disk() {
     let db = SqliteDatabase::open_in_memory().await.unwrap();
     common::reel_event_location_scope_contract(Arc::new(db)).await;
@@ -785,6 +791,12 @@ async fn finance_partner_allocation_boundary_in_memory() {
 async fn finance_aging_in_memory() {
     let db = SqliteDatabase::open_in_memory().await.unwrap();
     common::finance_aging_contract(Arc::new(db)).await;
+}
+
+#[tokio::test]
+async fn finance_void_timing_aging_in_memory() {
+    let db = SqliteDatabase::open_in_memory().await.unwrap();
+    common::finance_void_timing_aging_contract(Arc::new(db)).await;
 }
 
 #[tokio::test]
@@ -2517,6 +2529,7 @@ async fn attachment_audit_failure_rolls_back_metadata_and_cleans_only_its_stagin
             display_name: "原子测试".into(),
             permissions: vec![permission::SKU_MANAGE.into()],
             authorization: AuthorizationPolicy::unrestricted(),
+            team_ids: Vec::new(),
         },
         content: b"%PDF-1.7\natomic".to_vec(),
     };
@@ -2618,6 +2631,7 @@ async fn attachment_metadata_is_retained_and_cannot_be_physically_deleted() {
                 display_name: "保留测试".into(),
                 permissions: vec![permission::SKU_MANAGE.into()],
                 authorization: AuthorizationPolicy::unrestricted(),
+                team_ids: Vec::new(),
             },
             content: b"%PDF-1.7\nretain".to_vec(),
         })
@@ -2653,9 +2667,13 @@ async fn purchase_order_attachment_migration_preserves_metadata_and_immutability
 
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("attachment-source-migration.db");
-    let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", path.display()))
-        .await
-        .unwrap();
+    let pool = sqlx::SqlitePool::connect_with(
+        sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(&path)
+            .create_if_missing(true),
+    )
+    .await
+    .unwrap();
     sqlx::raw_sql(
         "CREATE TABLE tenants (id BLOB PRIMARY KEY);
          CREATE TABLE organizations (
@@ -2684,6 +2702,10 @@ async fn purchase_order_attachment_migration_preserves_metadata_and_immutability
              created_at TEXT NOT NULL,
              FOREIGN KEY (tenant_id, organization_id)
                  REFERENCES organizations(tenant_id, id)
+         );
+         CREATE TABLE evidence_links (
+             id BLOB PRIMARY KEY,
+             attachment_id BLOB NOT NULL REFERENCES attachments(id)
          );",
     )
     .execute(&pool)
@@ -2732,6 +2754,13 @@ async fn purchase_order_attachment_migration_preserves_metadata_and_immutability
     .execute(&pool)
     .await
     .unwrap();
+    let attachment_fk_target: String = sqlx::query_scalar(
+        "SELECT \"table\" FROM pragma_foreign_key_list('evidence_links') LIMIT 1",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(attachment_fk_target, "attachments");
     let retained: (String, String, i64, String) = sqlx::query_as(
         "SELECT original_name, object_key, size_bytes, created_at FROM attachments WHERE id = ?",
     )
@@ -2992,4 +3021,13 @@ async fn inventory_writes_reject_warehouses_outside_tenant_or_organization() {
         1
     );
     raw.close().await;
+}
+
+#[tokio::test]
+async fn reel_asset_storage_contract_on_disk() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = SqliteDatabase::open(&dir.path().join("reel-asset-contract.db"))
+        .await
+        .unwrap();
+    common::reel_asset_storage_contract(Arc::new(db)).await;
 }

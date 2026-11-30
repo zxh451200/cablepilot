@@ -726,6 +726,7 @@ mod tests {
             display_name: "受限销售".into(),
             permissions: vec![permission::SALES_MANAGE.into()],
             authorization: AuthorizationPolicy {
+                team_ids: Vec::new(),
                 data_scopes,
                 field_permissions: vec![FieldPermissionRule {
                     field: "*".into(),
@@ -869,6 +870,7 @@ mod tests {
             display_name: "字段受限".into(),
             permissions: Vec::new(),
             authorization: AuthorizationPolicy {
+                team_ids: Vec::new(),
                 data_scopes: Vec::new(),
                 field_permissions: vec![
                     cablepilot_core::domain::identity::FieldPermissionRule {

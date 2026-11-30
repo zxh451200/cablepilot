@@ -269,6 +269,113 @@ impl ReelAssetAction {
     }
 }
 
+impl ReelAssetState {
+    pub fn validate_appended_events(&self, previous: &Self) -> Result<(), DomainError> {
+        if self.asset.id != previous.asset.id
+            || self.events.len() <= previous.events.len()
+            || self.events[..previous.events.len()] != *previous.events.as_slice()
+        {
+            return Err(DomainError::BalanceInvariant(
+                "盘具历史只能原样保留并追加新事件".into(),
+            ));
+        }
+        let loan_id = match (previous.asset.status, self.asset.status) {
+            (ReelAssetStatus::Available, ReelAssetStatus::Lent) => self.asset.open_loan_id,
+            _ => previous.asset.open_loan_id,
+        };
+        let partner_id = previous
+            .events
+            .iter()
+            .rev()
+            .find(|event| event.kind == ReelAssetEventKind::Lent)
+            .and_then(|event| event.partner_id);
+        let (kind, partner_id, deposit_kind, deposit_amount) =
+            match (previous.asset.status, self.asset.status) {
+                (ReelAssetStatus::Available, ReelAssetStatus::Lent) => (
+                    ReelAssetEventKind::Lent,
+                    self.events[previous.events.len()].partner_id,
+                    ReelAssetEventKind::DepositReceived,
+                    self.asset.deposit_amount,
+                ),
+                (ReelAssetStatus::Available, ReelAssetStatus::Scrapped) => (
+                    ReelAssetEventKind::Scrapped,
+                    self.asset.owner_partner_id,
+                    ReelAssetEventKind::DepositForfeited,
+                    Money::ZERO,
+                ),
+                (ReelAssetStatus::Lent, ReelAssetStatus::Available) => (
+                    ReelAssetEventKind::Returned,
+                    partner_id,
+                    ReelAssetEventKind::DepositRefunded,
+                    previous.deposit.balance,
+                ),
+                (ReelAssetStatus::Lent, ReelAssetStatus::Lost) => (
+                    ReelAssetEventKind::Lost,
+                    partner_id,
+                    ReelAssetEventKind::DepositForfeited,
+                    previous.deposit.balance,
+                ),
+                (ReelAssetStatus::Lent, ReelAssetStatus::Scrapped) => (
+                    ReelAssetEventKind::Scrapped,
+                    partner_id,
+                    ReelAssetEventKind::DepositForfeited,
+                    previous.deposit.balance,
+                ),
+                _ => return Err(DomainError::BalanceInvariant("盘具状态转换不合法".into())),
+            };
+        let appended = &self.events[previous.events.len()..];
+        if (kind == ReelAssetEventKind::Lent || previous.asset.status == ReelAssetStatus::Lent)
+            && partner_id.is_none()
+        {
+            return Err(DomainError::BalanceInvariant(
+                "盘具借还或报废事件缺少往来单位".into(),
+            ));
+        }
+        let expected_len = if deposit_amount.is_zero() { 1 } else { 2 };
+        if appended.len() != expected_len {
+            return Err(DomainError::BalanceInvariant(
+                "盘具状态事件与押金事件必须成对追加".into(),
+            ));
+        }
+        let lifecycle = &appended[0];
+        if lifecycle.kind != kind
+            || lifecycle.loan_id != loan_id
+            || lifecycle.partner_id != partner_id
+            || !lifecycle.amount.is_zero()
+        {
+            return Err(DomainError::BalanceInvariant(
+                "盘具生命周期事件与状态或借次不匹配".into(),
+            ));
+        }
+        if matches!(
+            kind,
+            ReelAssetEventKind::Lost | ReelAssetEventKind::Scrapped
+        ) && lifecycle
+            .reason
+            .as_deref()
+            .is_none_or(|reason| reason.trim().is_empty())
+        {
+            return Err(DomainError::BalanceInvariant(
+                "遗失或报废事件必须填写原因".into(),
+            ));
+        }
+        if expected_len == 2 {
+            let deposit = &appended[1];
+            if deposit.kind != deposit_kind
+                || deposit.loan_id != loan_id
+                || deposit.partner_id != partner_id
+                || deposit.amount != deposit_amount
+                || deposit.reason.is_some()
+            {
+                return Err(DomainError::BalanceInvariant(
+                    "押金事件与生命周期事件或金额不匹配".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -294,6 +401,7 @@ mod tests {
             deposit: ReelAssetDeposit::empty(asset().id),
             events: Vec::new(),
         };
+        state.deposit = ReelAssetDeposit::empty(state.asset.id);
         assert_eq!(state.asset.asset_code, "DRUM-001");
         assert_eq!(state.asset.specification.as_deref(), Some("木盘"));
         let deposit = state.asset.deposit_amount;
@@ -305,7 +413,10 @@ mod tests {
 
         state.deposit.receive(deposit).unwrap();
         assert_eq!(state.deposit.forfeit().unwrap(), deposit);
-        assert_eq!(state.deposit.received_total, state.deposit.forfeited_total);
+        assert_eq!(
+            state.deposit.received_total,
+            state.deposit.balance + state.deposit.refunded_total + state.deposit.forfeited_total
+        );
         assert_eq!(state.deposit.balance, Money::ZERO);
     }
 
@@ -335,5 +446,110 @@ mod tests {
         assert!(
             ReelAsset::new(Uuid::now_v7(), Uuid::now_v7(), " ", None, None, Money::ZERO).is_err()
         );
+    }
+
+    #[test]
+    fn appended_events_require_matching_deposit_and_loan_lineage() {
+        let mut previous = ReelAssetState {
+            asset: asset(),
+            deposit: ReelAssetDeposit::empty(asset().id),
+            events: Vec::new(),
+        };
+        previous.deposit = ReelAssetDeposit::empty(previous.asset.id);
+        previous.events.push(ReelAssetEvent::new(
+            &previous.asset,
+            ReelAssetEventKind::Created,
+            None,
+            None,
+            Money::ZERO,
+            None,
+            Uuid::now_v7(),
+        ));
+        let partner_id = Uuid::now_v7();
+        let loan_id = new_id();
+        let mut lent = previous.clone();
+        lent.asset.status = ReelAssetStatus::Lent;
+        lent.asset.open_loan_id = Some(loan_id);
+        lent.deposit.receive(lent.asset.deposit_amount).unwrap();
+        lent.events.push(ReelAssetEvent::new(
+            &lent.asset,
+            ReelAssetEventKind::Lent,
+            Some(loan_id),
+            Some(partner_id),
+            Money::ZERO,
+            None,
+            Uuid::now_v7(),
+        ));
+        lent.events.push(ReelAssetEvent::new(
+            &lent.asset,
+            ReelAssetEventKind::DepositReceived,
+            Some(loan_id),
+            Some(partner_id),
+            lent.asset.deposit_amount,
+            None,
+            Uuid::now_v7(),
+        ));
+        lent.validate_appended_events(&previous).unwrap();
+
+        previous.asset.status = ReelAssetStatus::Lent;
+        previous.asset.open_loan_id = Some(loan_id);
+        previous
+            .deposit
+            .receive(previous.asset.deposit_amount)
+            .unwrap();
+        previous.events.push(ReelAssetEvent::new(
+            &previous.asset,
+            ReelAssetEventKind::Lent,
+            Some(loan_id),
+            Some(partner_id),
+            Money::ZERO,
+            None,
+            Uuid::now_v7(),
+        ));
+        previous.events.push(ReelAssetEvent::new(
+            &previous.asset,
+            ReelAssetEventKind::DepositReceived,
+            Some(loan_id),
+            Some(partner_id),
+            previous.asset.deposit_amount,
+            None,
+            Uuid::now_v7(),
+        ));
+
+        let mut next = previous.clone();
+        next.asset.status = ReelAssetStatus::Scrapped;
+        next.asset.open_loan_id = None;
+        let forfeited = next.deposit.forfeit().unwrap();
+        next.events.push(ReelAssetEvent::new(
+            &next.asset,
+            ReelAssetEventKind::Scrapped,
+            Some(loan_id),
+            Some(partner_id),
+            Money::ZERO,
+            Some("借出期间报废".into()),
+            Uuid::now_v7(),
+        ));
+        next.events.push(ReelAssetEvent::new(
+            &next.asset,
+            ReelAssetEventKind::DepositForfeited,
+            Some(loan_id),
+            Some(partner_id),
+            forfeited,
+            None,
+            Uuid::now_v7(),
+        ));
+        next.validate_appended_events(&previous).unwrap();
+
+        let mut missing_deposit = next.clone();
+        missing_deposit.events.pop();
+        assert!(missing_deposit.validate_appended_events(&previous).is_err());
+
+        let mut lost_lineage = next.clone();
+        lost_lineage.events[previous.events.len()].loan_id = None;
+        assert!(lost_lineage.validate_appended_events(&previous).is_err());
+
+        let mut wrong_partner = next;
+        wrong_partner.events[previous.events.len() + 1].partner_id = Some(Uuid::now_v7());
+        assert!(wrong_partner.validate_appended_events(&previous).is_err());
     }
 }

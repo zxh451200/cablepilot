@@ -110,6 +110,8 @@ pub async fn attachment_lifecycle_contract(db: Arc<dyn Database>) {
         document_no: "SO-ATTACHMENT".into(),
         customer_id: partner.id,
         warehouse_id: warehouse.id,
+        owner_user_id: None,
+        team_id: None,
         document_date: "2026-11-25".into(),
         status: SalesOrderStatus::Draft,
         approval_status: ApprovalStatus::NotRequired,
@@ -164,6 +166,7 @@ pub async fn attachment_lifecycle_contract(db: Arc<dyn Database>) {
         display_name: "附件操作员".into(),
         permissions: vec![permission::SKU_MANAGE.into()],
         authorization: AuthorizationPolicy::unrestricted(),
+        team_ids: Vec::new(),
     };
     let colleague = AuthContext {
         user_id: Uuid::now_v7(),

@@ -89,6 +89,8 @@ async fn fixture(
         document_no: format!("SO-{}", Uuid::now_v7()),
         customer_id: customer.id,
         warehouse_id: warehouse.id,
+        owner_user_id: None,
+        team_id: None,
         document_date: "2026-11-25".into(),
         status: SalesOrderStatus::Confirmed,
         approval_status: ApprovalStatus::NotRequired,

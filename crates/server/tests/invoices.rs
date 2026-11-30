@@ -358,6 +358,7 @@ async fn spawn_server() -> Server {
             display_name: "管理员".into(),
             permissions: permission::ALL.iter().map(|p| p.to_string()).collect(),
             authorization: AuthorizationPolicy::unrestricted(),
+            team_ids: Vec::new(),
         },
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

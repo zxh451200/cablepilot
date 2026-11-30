@@ -5,6 +5,7 @@ use crate::backend::{
     quality_submission_blocked, DecideQualityInput, PendingWrite, SubmitQualityInput,
 };
 use crate::theme::{self, color};
+use crate::views::attachments;
 use crate::workbench::{
     clear, field, finish_action, picker_row, section_title, text_of, Workbench,
 };
@@ -30,6 +31,7 @@ pub struct QualityForm {
     scrap_disposition: Option<ScrapDisposition>,
     pending_submit: PendingWrite<SubmitQualityInput>,
     pending_approval: PendingWrite<DecideQualityInput>,
+    pub(crate) attachments: attachments::AttachmentPanel,
 }
 
 impl QualityForm {
@@ -211,6 +213,13 @@ pub fn render(
                                     let Some(wb) = app.workbench.as_mut() else {
                                         return;
                                     };
+                                    if wb.quality_form.attachments.is_blocking() {
+                                        wb.set_error(
+                                            "附件正在处理或上传结果待确认，暂不能切换盘号。",
+                                        );
+                                        cx.notify();
+                                        return;
+                                    }
                                     if wb.quality_form.selected_reel != Some(id) {
                                         wb.quality_form.pending_submit.clear();
                                         wb.quality_form.pending_approval.clear();
@@ -355,6 +364,13 @@ fn render_reel(
                             let Some(wb) = app.workbench.as_mut() else {
                                 return;
                             };
+                            if wb.quality_form.selected_inspection != Some(id)
+                                && wb.quality_form.attachments.is_blocking()
+                            {
+                                wb.set_error("附件正在处理或上传结果待确认，暂不能切换质检记录。");
+                                cx.notify();
+                                return;
+                            }
                             wb.quality_form.selected_inspection = Some(id);
                             wb.quality_form.pending_decision = None;
                             wb.quality_form.scrap_disposition = None;
@@ -420,6 +436,13 @@ fn render_decision(
         } else {
             div().into_any_element()
         })
+        .child(section_title("检查附件"))
+        .child(attachments::render(
+            wb,
+            cablepilot_core::domain::attachment::AttachmentSourceType::QualityInspection,
+            inspection_id,
+            cx,
+        ))
         .child(if pending && wb.access.can(permission::QUALITY_APPROVE) {
             div()
                 .flex()

@@ -55,6 +55,21 @@ fn postgres_finance_allocation_static_contract() {
     assert!(snapshot.contains("a.created_at < $1::timestamptz"));
     assert!(snapshot.contains("d.created_at < $2::timestamptz"));
     assert!(snapshot.contains("d.organization_id = $4"));
+    assert!(snapshot.contains("d.voided_at"));
+
+    let snapshot_mapping = postgres
+        .split_once("impl FinanceDocumentSnapshotRow")
+        .unwrap()
+        .1
+        .split_once("struct FinanceDocumentPrintStorageRow")
+        .unwrap()
+        .0;
+    assert!(snapshot_mapping.contains("at >= snapshot_before"));
+    assert!(snapshot_mapping.contains("FinanceStatus::Open"));
+
+    let migration = include_str!("../migrations/postgres/0046_finance_voided_at.sql");
+    assert!(migration.contains("voided_at TIMESTAMPTZ NULL"));
+    assert!(migration.contains("Existing void rows keep NULL"));
 }
 
 /// 无需数据库即可验证 PostgreSQL 信用路径没有退回默认空锁/池外快照。
@@ -377,6 +392,7 @@ async fn storage_lifecycles_postgres() {
     common::finance_cross_document_allocation_and_reversal_contract(db.clone()).await;
     common::finance_cross_document_concurrency_contract(db.clone()).await;
     common::finance_aging_contract(db.clone()).await;
+    common::finance_void_timing_aging_contract(db.clone()).await;
     common::finance_partner_allocation_boundary_contract(db.clone()).await;
     common::finance_reversal_concurrency_and_lock_order_contract(db.clone()).await;
     common::quote_lifecycle(db.clone()).await;
@@ -394,6 +410,16 @@ async fn storage_lifecycles_postgres() {
 }
 
 #[tokio::test]
+async fn reel_asset_storage_contract_postgres() {
+    let Ok(url) = std::env::var("CABLEPILOT_TEST_DATABASE_URL") else {
+        eprintln!("跳过：未设置 CABLEPILOT_TEST_DATABASE_URL");
+        return;
+    };
+    let db = Arc::new(PostgresDatabase::connect(&url).await.unwrap());
+    common::reel_asset_storage_contract(db).await;
+}
+
+#[tokio::test]
 async fn reel_event_location_scope_contract_postgres() {
     let Ok(url) = std::env::var("CABLEPILOT_TEST_DATABASE_URL") else {
         eprintln!("跳过：未设置 CABLEPILOT_TEST_DATABASE_URL");
@@ -401,6 +427,16 @@ async fn reel_event_location_scope_contract_postgres() {
     };
     let db = Arc::new(PostgresDatabase::connect(&url).await.unwrap());
     common::reel_event_location_scope_contract(db).await;
+}
+
+#[tokio::test]
+async fn warehouse_zone_storage_contract_postgres() {
+    let Ok(url) = std::env::var("CABLEPILOT_TEST_DATABASE_URL") else {
+        eprintln!("跳过：未设置 CABLEPILOT_TEST_DATABASE_URL");
+        return;
+    };
+    let db = Arc::new(PostgresDatabase::connect(&url).await.unwrap());
+    common::warehouse_zone_storage_contract(db).await;
 }
 
 #[tokio::test]

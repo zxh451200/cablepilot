@@ -1082,6 +1082,291 @@ pub async fn finance_partner_allocation_boundary_contract(db: Arc<dyn Database>)
     assert!(posted.payment.partner_id.is_none());
 }
 
+pub async fn finance_void_timing_aging_contract(db: Arc<dyn Database>) {
+    let company = cablepilot_core::services::SetupService::new(db.clone())
+        .create_company("财务作废时点测试公司")
+        .await
+        .unwrap();
+    let now = time::OffsetDateTime::now_utc();
+    let as_of = now.date() + time::Duration::days(2);
+    let at_noon = |date: time::Date| {
+        date.midnight().assume_offset(time::UtcOffset::UTC) + time::Duration::hours(12)
+    };
+    let voided_after_as_of = at_noon(as_of + time::Duration::days(1));
+    let voided_before_as_of = at_noon(as_of - time::Duration::days(1));
+    let voided_at_boundary = as_of
+        .next_day()
+        .unwrap()
+        .midnight()
+        .assume_offset(time::UtcOffset::UTC);
+    let voided_after = insert_test_document(
+        &db,
+        company.tenant_id,
+        company.organization_id,
+        "AR-VOID-AFTER",
+        FinanceDirection::Receivable,
+        None,
+        "100",
+        FinanceStatus::Open,
+        Some("2025-01-01"),
+    )
+    .await;
+    let voided_before = insert_test_document(
+        &db,
+        company.tenant_id,
+        company.organization_id,
+        "AR-VOID-BEFORE",
+        FinanceDirection::Receivable,
+        None,
+        "100",
+        FinanceStatus::Open,
+        Some("2025-01-01"),
+    )
+    .await;
+    let voided_on_boundary = insert_test_document(
+        &db,
+        company.tenant_id,
+        company.organization_id,
+        "AR-VOID-BOUNDARY",
+        FinanceDirection::Receivable,
+        None,
+        "100",
+        FinanceStatus::Open,
+        Some("2025-01-01"),
+    )
+    .await;
+    let legacy_void = insert_test_document(
+        &db,
+        company.tenant_id,
+        company.organization_id,
+        "AR-VOID-LEGACY",
+        FinanceDirection::Receivable,
+        None,
+        "100",
+        FinanceStatus::Void,
+        Some("2025-01-01"),
+    )
+    .await;
+    let service_void = insert_test_document(
+        &db,
+        company.tenant_id,
+        company.organization_id,
+        "AR-VOID-SERVICE",
+        FinanceDirection::Receivable,
+        None,
+        "100",
+        FinanceStatus::Open,
+        Some("2025-01-01"),
+    )
+    .await;
+    let finance = FinanceService::new(db.clone());
+    let mut tx = db.begin().await.unwrap();
+    tx.mark_finance_document_void(
+        company.tenant_id,
+        company.organization_id,
+        voided_after.id,
+        voided_after.version,
+        voided_after_as_of,
+    )
+    .await
+    .unwrap();
+    tx.mark_finance_document_void(
+        company.tenant_id,
+        company.organization_id,
+        voided_before.id,
+        voided_before.version,
+        voided_before_as_of,
+    )
+    .await
+    .unwrap();
+    tx.mark_finance_document_void(
+        company.tenant_id,
+        company.organization_id,
+        voided_on_boundary.id,
+        voided_on_boundary.version,
+        voided_at_boundary,
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+
+    let actor = new_id();
+    let voided = finance
+        .void_document(
+            company.tenant_id,
+            company.organization_id,
+            service_void.id,
+            actor,
+            service_void.version,
+            "  录入错误作废  ",
+            "finance-void-service",
+        )
+        .await
+        .unwrap();
+    assert_eq!(voided.status, FinanceStatus::Void);
+    assert_eq!(voided.version, service_void.version + 1);
+    let replay = finance
+        .void_document(
+            company.tenant_id,
+            company.organization_id,
+            service_void.id,
+            new_id(),
+            service_void.version,
+            "录入错误作废",
+            "finance-void-service",
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        replay, voided,
+        "same key must return the saved void response"
+    );
+    assert!(
+        finance
+            .void_document(
+                company.tenant_id,
+                company.organization_id,
+                service_void.id,
+                actor,
+                service_void.version,
+                "不同原因",
+                "finance-void-service",
+            )
+            .await
+            .is_err(),
+        "same key must not accept a different reason"
+    );
+    let audits = db
+        .list_audit_events(company.tenant_id, "finance_document", service_void.id)
+        .await
+        .unwrap();
+    assert_eq!(audits.len(), 1);
+    assert_eq!(audits[0].actor_user_id, Some(actor));
+    assert_eq!(audits[0].action, "finance.document_voided");
+    assert_eq!(audits[0].detail["reason"], "录入错误作废");
+    let outbox = db
+        .list_outbox_events(company.tenant_id, "finance.document_voided")
+        .await
+        .unwrap();
+    assert_eq!(outbox.len(), 1);
+    assert_eq!(
+        outbox[0].payload["finance_document_id"],
+        service_void.id.to_string()
+    );
+    assert_eq!(outbox[0].payload["reason"], "录入错误作废");
+
+    let query = |as_of| FinanceAgingQuery {
+        as_of,
+        direction: None,
+        partner_id: None,
+        due_from: None,
+        due_to: None,
+        bucket: None,
+    };
+    let historical = finance
+        .aging(company.tenant_id, company.organization_id, query(as_of))
+        .await
+        .unwrap();
+    assert_eq!(
+        historical.items.len(),
+        2,
+        "later void and void exactly at the exclusive boundary must remain historical"
+    );
+    let item = &historical.items[0];
+    assert_eq!(item.document.id, voided_after.id);
+    assert_eq!(item.outstanding.value(), d("100"));
+    assert_eq!(item.document.status, FinanceStatus::Open);
+    assert!(historical.items.iter().any(|item| {
+        item.document.id == voided_on_boundary.id
+            && item.outstanding.value() == d("100")
+            && item.document.status == FinanceStatus::Open
+    }));
+    assert!(!historical
+        .items
+        .iter()
+        .any(|item| item.document.id == voided_before.id));
+    assert!(!historical
+        .items
+        .iter()
+        .any(|item| item.document.id == legacy_void.id));
+
+    let current = finance
+        .aging(
+            company.tenant_id,
+            company.organization_id,
+            query(as_of + time::Duration::days(1)),
+        )
+        .await
+        .unwrap();
+    assert!(current.items.is_empty(), "current aging must exclude voids");
+    assert!(finance
+        .void_document(
+            company.tenant_id,
+            company.organization_id,
+            service_void.id,
+            new_id(),
+            service_void.version,
+            "重复作废",
+            "finance-void-service-again",
+        )
+        .await
+        .is_err());
+
+    let ever_allocated = insert_test_document(
+        &db,
+        company.tenant_id,
+        company.organization_id,
+        "AR-VOID-REVERSED-HISTORY",
+        FinanceDirection::Receivable,
+        None,
+        "50",
+        FinanceStatus::Open,
+        None,
+    )
+    .await;
+    let (payment, _) = finance
+        .record_payment(
+            company.tenant_id,
+            company.organization_id,
+            ever_allocated.id,
+            d("50"),
+            "bank",
+            None,
+        )
+        .await
+        .unwrap();
+    let reversed = finance
+        .reverse_payment_with_key_and_actor(
+            company.tenant_id,
+            company.organization_id,
+            payment.id,
+            "测试历史分配".into(),
+            "void-reversed-history",
+            Some(actor),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reversed.documents[0].status, FinanceStatus::Open);
+    assert_eq!(reversed.documents[0].settled_amount.value(), Decimal::ZERO);
+    assert!(finance
+        .void_document(
+            company.tenant_id,
+            company.organization_id,
+            ever_allocated.id,
+            actor,
+            reversed.documents[0].version,
+            "不能抹除已分配历史",
+            "void-ever-allocated",
+        )
+        .await
+        .is_err());
+    assert!(db
+        .list_audit_events(company.tenant_id, "finance_document", ever_allocated.id)
+        .await
+        .unwrap()
+        .is_empty());
+}
+
 pub async fn finance_aging_contract(db: Arc<dyn Database>) {
     let company = cablepilot_core::services::SetupService::new(db.clone())
         .create_company("财务账龄测试公司")

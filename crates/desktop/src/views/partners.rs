@@ -4,12 +4,14 @@
 
 use crate::app::CablePilotApp;
 use crate::theme::{self, color};
+use crate::views::attachments;
 use crate::workbench::{field, section_title};
 use cablepilot_core::domain::partner::{BusinessPartner, PartnerStatus, PartnerType};
 use gpui_kit::component::button::*;
 use gpui_kit::component::input::InputState;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use uuid::Uuid;
 
 pub struct PartnerForm {
     code: Option<Entity<InputState>>,
@@ -19,6 +21,8 @@ pub struct PartnerForm {
     payment_term_days: Option<Entity<InputState>>,
     credit_limit: Option<Entity<InputState>>,
     partner_type: PartnerType,
+    attachment_partner: Option<Uuid>,
+    pub(crate) attachments: attachments::AttachmentPanel,
 }
 
 impl Default for PartnerForm {
@@ -31,6 +35,8 @@ impl Default for PartnerForm {
             payment_term_days: None,
             credit_limit: None,
             partner_type: PartnerType::Customer,
+            attachment_partner: None,
+            attachments: attachments::AttachmentPanel::default(),
         }
     }
 }
@@ -101,12 +107,14 @@ pub fn render(
         ]
         .map(String::from),
         true,
+        false,
         None,
     ));
     for partner in partners {
         let partner_id = partner.id;
         let version = partner.version;
         let blocked = partner.status == PartnerStatus::Blocked;
+        let attachment_selected = wb.partner_form.attachment_partner == Some(partner_id);
         let cells = [
             partner.partner_code.clone(),
             partner.partner_type.as_code().to_string(),
@@ -119,31 +127,67 @@ pub fn render(
             String::new(),
         ];
         let toggle_label = if blocked { "解冻" } else { "冻结" };
-        let action = Button::new(SharedString::from(format!("partner-toggle-{partner_id}")))
-            .ghost()
-            .compact()
-            .label(toggle_label)
-            .on_click(cx.listener(move |app, _, _, cx| {
-                let wb = app.workbench.as_mut().unwrap();
-                let backend = wb.backend.clone();
-                let result = wb.runtime.block_on(async move {
-                    backend
-                        .set_partner_status(partner_id, !blocked, version)
-                        .await
-                });
-                crate::workbench::finish_action(
-                    wb,
-                    if blocked {
-                        "解冻伙伴"
-                    } else {
-                        "冻结伙伴"
-                    },
-                    result.map(|_| ()),
-                    true,
-                );
-                cx.notify();
-            }));
-        let line = row(cells, false, Some(action.into_any_element()));
+        let action = div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .gap_1()
+            .child(
+                Button::new(SharedString::from(format!(
+                    "partner-attachments-{partner_id}"
+                )))
+                .ghost()
+                .compact()
+                .label(if attachment_selected {
+                    "收起附件"
+                } else {
+                    "附件"
+                })
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    let wb = app.workbench.as_mut().unwrap();
+                    let form = &mut wb.partner_form;
+                    if !attachments::select_attachment_source(
+                        &mut form.attachments,
+                        &mut form.attachment_partner,
+                        partner_id,
+                    ) {
+                        wb.set_error("附件正在处理或上传结果待确认，暂不能切换业务伙伴。");
+                    }
+                    cx.notify();
+                })),
+            )
+            .child(
+                Button::new(SharedString::from(format!("partner-toggle-{partner_id}")))
+                    .ghost()
+                    .compact()
+                    .label(toggle_label)
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        let wb = app.workbench.as_mut().unwrap();
+                        let backend = wb.backend.clone();
+                        let result = wb.runtime.block_on(async move {
+                            backend
+                                .set_partner_status(partner_id, !blocked, version)
+                                .await
+                        });
+                        crate::workbench::finish_action(
+                            wb,
+                            if blocked {
+                                "解冻伙伴"
+                            } else {
+                                "冻结伙伴"
+                            },
+                            result.map(|_| ()),
+                            true,
+                        );
+                        cx.notify();
+                    })),
+            );
+        let line = row(
+            cells,
+            false,
+            attachment_selected,
+            Some(action.into_any_element()),
+        );
         table = table.child(line);
     }
     if wb.partners.is_empty() {
@@ -154,6 +198,31 @@ pub fn render(
                 .child("还没有客户或供应商。先在下面新建，然后就可以在采购 / 销售单据里选择。"),
         );
     }
+
+    let selected_partner = wb
+        .partner_form
+        .attachment_partner
+        .and_then(|partner_id| wb.partners.iter().find(|partner| partner.id == partner_id))
+        .cloned();
+    let selected_partner_attachments = if let Some(partner) = selected_partner {
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(section_title(&format!(
+                "业务伙伴附件 · {} ({})",
+                partner.display_name, partner.partner_code
+            )))
+            .child(attachments::render(
+                wb,
+                cablepilot_core::domain::attachment::AttachmentSourceType::BusinessPartner,
+                partner.id,
+                cx,
+            ))
+            .into_any_element()
+    } else {
+        div().into_any_element()
+    };
 
     let form = &wb.partner_form;
     let (Some(code), Some(legal_name), Some(display_name), Some(phone)) = (
@@ -335,6 +404,7 @@ pub fn render(
         .child(section_title("客户与供应商"))
         .child(filter_buttons)
         .child(table)
+        .child(selected_partner_attachments)
         .child(create)
         .into_any_element()
 }
@@ -397,7 +467,7 @@ fn clear_all(form: &mut PartnerForm, window: &mut Window, cx: &mut Context<Cable
     form.partner_type = PartnerType::Customer;
 }
 
-fn row(cells: [String; 9], header: bool, action: Option<AnyElement>) -> AnyElement {
+fn row(cells: [String; 9], header: bool, selected: bool, action: Option<AnyElement>) -> AnyElement {
     let action_label = cells[8].clone();
     let mut row = div()
         .w_full()
@@ -406,6 +476,8 @@ fn row(cells: [String; 9], header: bool, action: Option<AnyElement>) -> AnyEleme
         .flex_row()
         .bg(color(if header {
             theme::BACKGROUND
+        } else if selected {
+            theme::SURFACE_MUTED
         } else {
             theme::SURFACE
         }))
@@ -425,7 +497,7 @@ fn row(cells: [String; 9], header: bool, action: Option<AnyElement>) -> AnyEleme
     }
     row.child(
         div()
-            .w(px(90.))
+            .w(px(150.))
             .flex_shrink_0()
             .whitespace_normal()
             .px_2()

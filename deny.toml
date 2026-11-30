@@ -1,0 +1,45 @@
+# cargo-deny policy. Run from the repository root:
+#   cargo deny --locked check advisories bans licenses sources
+# License entries are individual SPDX identifiers, not wildcards. A dependency
+# must have at least one license choice composed entirely from this list.
+
+[advisories]
+version = 2
+yanked = "deny"
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+highlight = "all"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []
+
+[licenses]
+version = 2
+# These are the permissive licenses selected by the locked dependency graph.
+# GPL/LGPL branches in dual-licensed crates are deliberately not allowed.
+allow = [
+    "0BSD",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "CC0-1.0",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    "MIT-0",
+    "MPL-2.0",
+    "Unicode-3.0",
+    "Zlib",
+]
+
+# The five CablePilot workspace crates are proprietary (UNLICENSED) and have
+# publish = false. They are represented in the SBOM but are not redistributed
+# as registry dependencies, so cargo-deny ignores their private license.
+[licenses.private]
+ignore = true

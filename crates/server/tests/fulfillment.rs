@@ -6,6 +6,7 @@ use cablepilot_core::domain::identity::{permission, AuthContext, AuthorizationPo
 use cablepilot_core::domain::partner::PartnerType;
 use cablepilot_core::domain::purchase::NewPurchaseOrderLine;
 use cablepilot_core::domain::reel::QualityStatus;
+use cablepilot_core::domain::reservation::ReservationStatus;
 use cablepilot_core::domain::sales::NewSalesOrderLine;
 use cablepilot_core::export::ExportService;
 use cablepilot_core::repository::Database as _;
@@ -18,6 +19,7 @@ use cablepilot_server::state::AppState;
 use cablepilot_storage::{FileSystemAttachmentStore, SqliteDatabase};
 use rust_decimal::Decimal;
 use serde_json::{json, Value};
+use sqlx::sqlite::{SqliteConnectOptions, SqlitePool, SqlitePoolOptions};
 use std::net::SocketAddr;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -29,6 +31,7 @@ const PASSWORD: &str = "fulfillment-http-password";
 struct Server {
     addr: SocketAddr,
     db: Arc<SqliteDatabase>,
+    pool: SqlitePool,
     tenant: Uuid,
     organization: Uuid,
     warehouse: Uuid,
@@ -118,7 +121,18 @@ async fn token(server: &Server, login: &str) -> String {
 }
 
 async fn spawn_server() -> Server {
-    let db = Arc::new(SqliteDatabase::open_in_memory().await.unwrap());
+    let attachments = tempfile::tempdir().unwrap();
+    let db_path = attachments.path().join("fulfillment.sqlite3");
+    let db = Arc::new(SqliteDatabase::open(&db_path).await.unwrap());
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            SqliteConnectOptions::new()
+                .filename(&db_path)
+                .foreign_keys(true),
+        )
+        .await
+        .unwrap();
     let setup = SetupService::new(db.clone());
     let inventory = InventoryService::new(db.clone());
     let purchase = PurchaseService::new(db.clone(), inventory.clone());
@@ -285,7 +299,6 @@ async fn spawn_server() -> Server {
         .await
         .unwrap();
 
-    let attachments = tempfile::tempdir().unwrap();
     let state = AppState {
         company: company.clone(),
         setup,
@@ -317,6 +330,7 @@ async fn spawn_server() -> Server {
             display_name: "管理员".into(),
             permissions: permission::ALL.iter().map(|p| p.to_string()).collect(),
             authorization: AuthorizationPolicy::unrestricted(),
+            team_ids: Vec::new(),
         },
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -327,6 +341,7 @@ async fn spawn_server() -> Server {
     Server {
         addr,
         db,
+        pool,
         tenant: company.tenant_id,
         organization: company.organization_id,
         warehouse: warehouse.id,
@@ -571,4 +586,514 @@ async fn fulfillment_http_lifecycle_enforces_permissions_and_posts_once() {
     assert_eq!(state.plan.status, FulfillmentPlanStatus::Completed);
     assert_eq!(state.tasks[0].status, PickingTaskStatus::Posted);
     assert_eq!(state.delivery_lines.len(), 1);
+}
+
+#[tokio::test]
+async fn fulfillment_http_review_recovery_and_cancel_are_idempotent_and_atomic() {
+    let server = spawn_server().await;
+    let admin = token(&server, "fulfillment-admin").await;
+    let picker = token(&server, "fulfillment-picker").await;
+    let reviewer = token(&server, "fulfillment-reviewer").await;
+    let reel_before = server
+        .db
+        .get_reel(server.tenant, server.reel)
+        .await
+        .unwrap()
+        .unwrap();
+    let finance_before = server
+        .db
+        .list_finance_documents(server.tenant)
+        .await
+        .unwrap();
+    let deliveries_before = server
+        .db
+        .list_sales_deliveries(server.tenant, Some(server.order))
+        .await
+        .unwrap();
+    let ledger_before = server
+        .db
+        .list_ledger_for_document(server.tenant, server.order)
+        .await
+        .unwrap();
+
+    let created = request(
+        &server,
+        "POST",
+        "/api/v1/fulfillment/plans",
+        Some(&admin),
+        Some("recovery-create"),
+        Some(json!({
+            "sales_order_id": server.order,
+            "customer_id": server.customer,
+            "warehouse_id": server.warehouse,
+            "document_no": "FP-HTTP-RECOVERY",
+            "allocation_rule": "fifo",
+            "algorithm_version": "v1",
+            "lines": [{
+                "line_no": 1,
+                "sales_order_line_id": server.order_line,
+                "reservation_id": server.reservation,
+                "sku_id": server.sku,
+                "reel_id": server.reel,
+                "lot_code": null,
+                "location_code": null,
+                "planned_qty": d("60"),
+                "tolerance": d("0.5"),
+                "assigned_to": server.picker
+            }]
+        })),
+    )
+    .await;
+    assert_eq!(created.status, 200, "{created:?}");
+    let plan_id = created.body["plan"]["id"].as_str().unwrap();
+    let allocated = request(
+        &server,
+        "POST",
+        &format!("/api/v1/fulfillment/plans/{plan_id}/allocate"),
+        Some(&admin),
+        Some("recovery-allocate"),
+        Some(json!({
+            "expected_plan_version": created.body["plan"]["version"],
+            "assignments": [{
+                "plan_line_id": created.body["lines"][0]["id"],
+                "assigned_to": server.picker
+            }]
+        })),
+    )
+    .await;
+    assert_eq!(allocated.status, 200, "{allocated:?}");
+    let task_id = allocated.body["tasks"][0]["id"].as_str().unwrap();
+    let pending_version = allocated.body["tasks"][0]["version"].as_i64().unwrap();
+
+    // 任务动作必须整响应重放；同键异体与旧版本均不能产生第二次状态迁移。
+    let start_body = json!({"expected_task_version": pending_version});
+    let start_path = format!("/api/v1/fulfillment/tasks/{task_id}/start");
+    let started = request(
+        &server,
+        "POST",
+        &start_path,
+        Some(&picker),
+        Some("recovery-start"),
+        Some(start_body.clone()),
+    )
+    .await;
+    assert_eq!(started.status, 200, "{started:?}");
+    let start_replay = request(
+        &server,
+        "POST",
+        &start_path,
+        Some(&picker),
+        Some("recovery-start"),
+        Some(start_body),
+    )
+    .await;
+    assert_eq!(start_replay.status, 200, "{start_replay:?}");
+    assert_eq!(start_replay.body, started.body);
+    let start_conflict = request(
+        &server,
+        "POST",
+        &start_path,
+        Some(&picker),
+        Some("recovery-start"),
+        Some(json!({"expected_task_version": pending_version + 1})),
+    )
+    .await;
+    assert_eq!(start_conflict.status, 409, "{start_conflict:?}");
+    let stale_start = request(
+        &server,
+        "POST",
+        &start_path,
+        Some(&picker),
+        Some("recovery-stale-start"),
+        Some(json!({"expected_task_version": pending_version})),
+    )
+    .await;
+    assert_eq!(stale_start.status, 409, "{stale_start:?}");
+    let mut task_version = started.body["tasks"][0]["version"].as_i64().unwrap();
+
+    let logistics = request(
+        &server,
+        "POST",
+        &format!("/api/v1/fulfillment/tasks/{task_id}/logistics"),
+        Some(&picker),
+        Some("recovery-logistics"),
+        Some(json!({
+            "expected_task_version": task_version,
+            "carrier": "复核退回承运商",
+            "tracking_no": "RECOVERY-001"
+        })),
+    )
+    .await;
+    assert_eq!(logistics.status, 200, "{logistics:?}");
+    task_version = logistics.body["tasks"][0]["version"].as_i64().unwrap();
+    let scan = |scan_key: &str, quantity: Decimal| {
+        json!({
+            "scan_key": scan_key,
+            "content": {
+                "sku_id": server.sku,
+                "warehouse_id": server.warehouse,
+                "reel_id": server.reel,
+                "location_code": null,
+                "observed_qty": quantity
+            },
+            "scanned_at": "2026-11-26T22:00:00Z"
+        })
+    };
+    let scanned = request(
+        &server,
+        "POST",
+        &format!("/api/v1/fulfillment/tasks/{task_id}/scans"),
+        Some(&picker),
+        None,
+        Some(scan("recovery-scan", d("60"))),
+    )
+    .await;
+    assert_eq!(scanned.status, 200, "{scanned:?}");
+    let picked = request(
+        &server,
+        "POST",
+        &format!("/api/v1/fulfillment/tasks/{task_id}/complete-pick"),
+        Some(&picker),
+        Some("recovery-pick"),
+        Some(json!({"expected_task_version": task_version, "actual_qty": d("60")})),
+    )
+    .await;
+    assert_eq!(picked.status, 200, "{picked:?}");
+    task_version = picked.body["tasks"][0]["version"].as_i64().unwrap();
+    let submitted = request(
+        &server,
+        "POST",
+        &format!("/api/v1/fulfillment/tasks/{task_id}/submit-review"),
+        Some(&picker),
+        Some("recovery-submit"),
+        Some(json!({"expected_task_version": task_version})),
+    )
+    .await;
+    assert_eq!(submitted.status, 200, "{submitted:?}");
+    let review_version = submitted.body["tasks"][0]["version"].as_i64().unwrap();
+
+    let reject_body = json!({
+        "expected_task_version": review_version,
+        "reason": "实测数量需要修正"
+    });
+    let reject_path = format!("/api/v1/fulfillment/tasks/{task_id}/reject-review");
+    let rejected = request(
+        &server,
+        "POST",
+        &reject_path,
+        Some(&reviewer),
+        Some("recovery-reject"),
+        Some(reject_body.clone()),
+    )
+    .await;
+    assert_eq!(rejected.status, 200, "{rejected:?}");
+    assert_eq!(rejected.body["tasks"][0]["status"], "picked");
+    let reject_replay = request(
+        &server,
+        "POST",
+        &reject_path,
+        Some(&reviewer),
+        Some("recovery-reject"),
+        Some(reject_body),
+    )
+    .await;
+    assert_eq!(reject_replay.body, rejected.body);
+    let reject_conflict = request(
+        &server,
+        "POST",
+        &reject_path,
+        Some(&reviewer),
+        Some("recovery-reject"),
+        Some(json!({
+            "expected_task_version": review_version,
+            "reason": "同键不得改写驳回原因"
+        })),
+    )
+    .await;
+    assert_eq!(reject_conflict.status, 409, "{reject_conflict:?}");
+    let rejected_version = rejected.body["tasks"][0]["version"].as_i64().unwrap();
+    let corrected_scan = request(
+        &server,
+        "POST",
+        &format!("/api/v1/fulfillment/tasks/{task_id}/scans"),
+        Some(&picker),
+        None,
+        Some(scan("recovery-corrected-scan", d("60.2"))),
+    )
+    .await;
+    assert_eq!(corrected_scan.status, 200, "{corrected_scan:?}");
+
+    let task_uuid = Uuid::parse_str(task_id).unwrap();
+    let task_before: (String, i64, Option<i64>, Option<String>, Option<String>) = sqlx::query(
+        "SELECT status, version, actual_qty_e6, picked_at, review_rejection_reason \
+         FROM picking_tasks WHERE id = ?",
+    )
+    .bind(task_uuid)
+    .fetch_one(&server.pool)
+    .await
+    .unwrap();
+    let snapshots_before: Vec<(i64, String, i64, i64, Option<String>, Option<String>)> = sqlx::query(
+        "SELECT revision, status, task_version, actual_qty_e6, invalidated_at, invalidation_reason \
+         FROM fulfillment_review_snapshots WHERE task_id = ? ORDER BY revision",
+    )
+    .bind(task_uuid)
+    .fetch_all(&server.pool)
+    .await
+    .unwrap();
+    let audits_before: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM audit_events WHERE action = 'fulfillment.actual_corrected'",
+    )
+    .fetch_one(&server.pool)
+    .await
+    .unwrap();
+    let claims_before: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM idempotency_keys WHERE tenant_id = ? AND key = ?")
+            .bind(server.tenant)
+            .bind("recovery-correct-rollback")
+            .fetch_one(&server.pool)
+            .await
+            .unwrap();
+    let before_failure = request(
+        &server,
+        "GET",
+        &format!("/api/v1/fulfillment/plans/{plan_id}"),
+        Some(&admin),
+        None,
+        None,
+    )
+    .await;
+
+    sqlx::query(
+        "CREATE TRIGGER force_fulfillment_correct_audit_failure BEFORE INSERT ON audit_events \
+         WHEN NEW.action = 'fulfillment.actual_corrected' \
+         BEGIN SELECT RAISE(ABORT, 'forced fulfillment correction audit failure'); END",
+    )
+    .execute(&server.pool)
+    .await
+    .unwrap();
+    let correct_body = json!({
+        "expected_task_version": rejected_version,
+        "actual_qty": d("60.2")
+    });
+    let failed_correct = request(
+        &server,
+        "POST",
+        &format!("/api/v1/fulfillment/tasks/{task_id}/correct-actual"),
+        Some(&picker),
+        Some("recovery-correct-rollback"),
+        Some(correct_body.clone()),
+    )
+    .await;
+    sqlx::query("DROP TRIGGER force_fulfillment_correct_audit_failure")
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    assert_eq!(failed_correct.status, 500, "{failed_correct:?}");
+
+    let task_after: (String, i64, Option<i64>, Option<String>, Option<String>) = sqlx::query(
+        "SELECT status, version, actual_qty_e6, picked_at, review_rejection_reason \
+         FROM picking_tasks WHERE id = ?",
+    )
+    .bind(task_uuid)
+    .fetch_one(&server.pool)
+    .await
+    .unwrap();
+    assert_eq!(task_after, task_before, "失败修正必须回滚任务更新");
+    let snapshots_after: Vec<(i64, String, i64, i64, Option<String>, Option<String>)> = sqlx::query(
+        "SELECT revision, status, task_version, actual_qty_e6, invalidated_at, invalidation_reason \
+         FROM fulfillment_review_snapshots WHERE task_id = ? ORDER BY revision",
+    )
+    .bind(task_uuid)
+    .fetch_all(&server.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        snapshots_after, snapshots_before,
+        "失败修正必须回滚快照更新"
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM audit_events WHERE action = 'fulfillment.actual_corrected'",
+        )
+        .fetch_one(&server.pool)
+        .await
+        .unwrap(),
+        audits_before,
+        "失败修正不得保留审计"
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM idempotency_keys WHERE tenant_id = ? AND key = ?",
+        )
+        .bind(server.tenant)
+        .bind("recovery-correct-rollback")
+        .fetch_one(&server.pool)
+        .await
+        .unwrap(),
+        claims_before,
+        "失败修正不得保留幂等声明"
+    );
+    let unchanged = request(
+        &server,
+        "GET",
+        &format!("/api/v1/fulfillment/plans/{plan_id}"),
+        Some(&admin),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(unchanged.body, before_failure.body, "失败修正必须完整回滚");
+
+    let corrected = request(
+        &server,
+        "POST",
+        &format!("/api/v1/fulfillment/tasks/{task_id}/correct-actual"),
+        Some(&picker),
+        Some("recovery-correct-rollback"),
+        Some(correct_body),
+    )
+    .await;
+    assert_eq!(corrected.status, 200, "{corrected:?}");
+    assert_eq!(corrected.body["tasks"][0]["version"], rejected_version + 1);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM audit_events WHERE action = 'fulfillment.actual_corrected'",
+        )
+        .fetch_one(&server.pool)
+        .await
+        .unwrap(),
+        audits_before + 1
+    );
+    let replay_claim: Option<String> = sqlx::query_scalar(
+        "SELECT response_json FROM idempotency_keys WHERE tenant_id = ? AND key = ?",
+    )
+    .bind(server.tenant)
+    .bind("recovery-correct-rollback")
+    .fetch_one(&server.pool)
+    .await
+    .unwrap();
+    assert!(replay_claim.is_some(), "重试必须保存幂等响应");
+    let resubmitted = request(
+        &server,
+        "POST",
+        &format!("/api/v1/fulfillment/tasks/{task_id}/submit-review"),
+        Some(&picker),
+        Some("recovery-resubmit"),
+        Some(json!({
+            "expected_task_version": corrected.body["tasks"][0]["version"]
+        })),
+    )
+    .await;
+    assert_eq!(resubmitted.status, 200, "{resubmitted:?}");
+    assert_eq!(
+        resubmitted.body["review_snapshots"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(
+        resubmitted.body["review_snapshots"][0]["status"],
+        "rejected"
+    );
+    assert_eq!(resubmitted.body["review_snapshots"][1]["status"], "pending");
+
+    let cancel_body = json!({
+        "expected_plan_version": resubmitted.body["plan"]["version"],
+        "reason": "客户取消，释放全部预留"
+    });
+    let cancel_path = format!("/api/v1/fulfillment/plans/{plan_id}/cancel");
+    let cancelled = request(
+        &server,
+        "POST",
+        &cancel_path,
+        Some(&admin),
+        Some("recovery-cancel"),
+        Some(cancel_body.clone()),
+    )
+    .await;
+    assert_eq!(cancelled.status, 200, "{cancelled:?}");
+    assert_eq!(cancelled.body["plan"]["status"], "cancelled");
+    let cancel_replay = request(
+        &server,
+        "POST",
+        &cancel_path,
+        Some(&admin),
+        Some("recovery-cancel"),
+        Some(cancel_body),
+    )
+    .await;
+    assert_eq!(cancel_replay.body, cancelled.body);
+    let cancel_conflict = request(
+        &server,
+        "POST",
+        &cancel_path,
+        Some(&admin),
+        Some("recovery-cancel"),
+        Some(json!({
+            "expected_plan_version": resubmitted.body["plan"]["version"],
+            "reason": "同键不得改写取消原因"
+        })),
+    )
+    .await;
+    assert_eq!(cancel_conflict.status, 409, "{cancel_conflict:?}");
+    assert!(cancelled.body["review_snapshots"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|snapshot| {
+            snapshot["status"] == "rejected" || snapshot["status"] == "invalidated"
+        }));
+
+    let reservations = server
+        .db
+        .list_stock_reservations(server.tenant, Some(server.order))
+        .await
+        .unwrap();
+    assert_eq!(reservations.len(), 1);
+    assert_eq!(reservations[0].status, ReservationStatus::Released);
+    assert_eq!(reservations[0].remaining(), Decimal::ZERO);
+    assert_eq!(reservations[0].released_qty, d("60"));
+    let reel_after = server
+        .db
+        .get_reel(server.tenant, server.reel)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        reel_after.remaining_length, reel_before.remaining_length,
+        "取消不得移动盘号长度"
+    );
+    assert_eq!(
+        reel_after.remaining_cost_value, reel_before.remaining_cost_value,
+        "取消不得移动盘号成本"
+    );
+    assert_eq!(reel_after.reserved_length, Decimal::ZERO);
+    assert_eq!(
+        server
+            .db
+            .list_finance_documents(server.tenant)
+            .await
+            .unwrap(),
+        finance_before,
+        "复核/取消不得形成应收"
+    );
+    assert_eq!(
+        server
+            .db
+            .list_sales_deliveries(server.tenant, Some(server.order))
+            .await
+            .unwrap(),
+        deliveries_before,
+        "复核/取消不得形成销售交付"
+    );
+    assert_eq!(
+        server
+            .db
+            .list_ledger_for_document(server.tenant, server.order)
+            .await
+            .unwrap(),
+        ledger_before,
+        "复核/取消不得形成库存流水"
+    );
 }

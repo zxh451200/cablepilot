@@ -150,6 +150,7 @@ async fn spawn_server() -> Server {
             .map(|value| value.to_string())
             .collect(),
         authorization: AuthorizationPolicy::unrestricted(),
+        team_ids: Vec::new(),
     };
     let state = AppState {
         company: company.clone(),

@@ -221,6 +221,40 @@ pub async fn list_payments(
 }
 
 #[derive(Deserialize)]
+pub struct VoidDocumentRequest {
+    expected_version: i64,
+    reason: String,
+}
+
+/// POST /api/v1/finance/documents/{id}/void —— 作废未核销的正向财务单据。
+pub async fn void_document(
+    State(s): State<AppState>,
+    auth: Auth,
+    Path(document_id): Path<Uuid>,
+    headers: HeaderMap,
+    Json(req): Json<VoidDocumentRequest>,
+) -> Result<Json<FinanceDocument>, ApiError> {
+    auth.require(permission::FINANCE_MANAGE)?;
+    require_organization(&auth.0, "finance_document", s.company.organization_id)?;
+    require_finance_amount(&auth.0)?;
+    require_document_scope(&s, &auth.0, document_id).await?;
+    let idempotency_key = idempotency_key(&headers)?;
+    let document = s
+        .finance
+        .void_document(
+            s.company.tenant_id,
+            s.company.organization_id,
+            document_id,
+            auth.0.user_id,
+            req.expected_version,
+            &req.reason,
+            &idempotency_key,
+        )
+        .await?;
+    Ok(Json(document))
+}
+
+#[derive(Deserialize)]
 pub struct ReversePaymentRequest {
     reason: String,
 }
@@ -363,6 +397,7 @@ mod tests {
         addr: SocketAddr,
         tokens: HashMap<&'static str, String>,
         document_id: Uuid,
+        admin_user_id: Uuid,
         limited_user_id: Uuid,
         company: cablepilot_core::domain::master::Company,
         db: Arc<SqliteDatabase>,
@@ -407,6 +442,16 @@ mod tests {
             (
                 "finance_manage_only",
                 "旧财务审批",
+                vec![permission::FINANCE_MANAGE.into()],
+            ),
+            (
+                "finance_manage_limited",
+                "受限财务作废",
+                vec![permission::FINANCE_MANAGE.into()],
+            ),
+            (
+                "finance_manage_no_amount",
+                "无金额字段财务作废",
                 vec![permission::FINANCE_MANAGE.into()],
             ),
             (
@@ -457,6 +502,55 @@ mod tests {
                 .unwrap();
             auth_tx.commit().await.unwrap();
         }
+        for (role_code, policy) in [
+            (
+                "finance_manage_limited",
+                AuthorizationPolicy {
+                    data_scopes: vec![
+                        DataScopeRule::allow("*", ScopeType::Tenant, None),
+                        DataScopeRule::deny(
+                            "finance_document",
+                            ScopeType::Explicit,
+                            Some(document.id.to_string()),
+                        ),
+                    ],
+                    field_permissions: vec![FieldPermissionRule {
+                        field: "*".into(),
+                        effect: AccessEffect::Allow,
+                    }],
+                },
+            ),
+            (
+                "finance_manage_no_amount",
+                AuthorizationPolicy {
+                    data_scopes: vec![DataScopeRule::allow("*", ScopeType::Tenant, None)],
+                    field_permissions: vec![
+                        FieldPermissionRule {
+                            field: "*".into(),
+                            effect: AccessEffect::Allow,
+                        },
+                        FieldPermissionRule {
+                            field: "finance.amount".into(),
+                            effect: AccessEffect::Deny,
+                        },
+                    ],
+                },
+            ),
+        ] {
+            let role = db
+                .list_roles(company.tenant_id)
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|role| role.role_code == role_code)
+                .unwrap();
+            let mut auth_tx = db.begin_identity().await.unwrap();
+            auth_tx
+                .replace_authorization(company.tenant_id, "role", role.id, &policy)
+                .await
+                .unwrap();
+            auth_tx.commit().await.unwrap();
+        }
 
         let mut tokens = HashMap::new();
         let mut admin_id = Uuid::nil();
@@ -471,6 +565,8 @@ mod tests {
             "finance_payment_only",
             "finance_reversal_only",
             "finance_manage_only",
+            "finance_manage_limited",
+            "finance_manage_no_amount",
             "finance_limited",
         ] {
             let user = identity
@@ -532,6 +628,7 @@ mod tests {
                 display_name: "引导管理员".into(),
                 permissions: permission::ALL.iter().map(|p| p.to_string()).collect(),
                 authorization: AuthorizationPolicy::unrestricted(),
+                team_ids: Vec::new(),
             },
         };
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -544,6 +641,7 @@ mod tests {
             addr,
             tokens,
             document_id: document.id,
+            admin_user_id: admin_id,
             limited_user_id,
             company: company.clone(),
             db,
@@ -611,6 +709,285 @@ mod tests {
     fn assert_ok(response: &HttpResponse) -> Value {
         assert_eq!(response.status, StatusCode::OK, "{response:?}");
         serde_json::from_slice(&response.body).unwrap()
+    }
+
+    async fn insert_document(
+        server: &TestServer,
+        document_no: &str,
+        amount: i64,
+        settled_amount: i64,
+        status: FinanceStatus,
+    ) -> FinanceDocument {
+        let document = FinanceDocument {
+            id: new_id(),
+            tenant_id: server.company.tenant_id,
+            organization_id: server.company.organization_id,
+            document_no: document_no.into(),
+            direction: FinanceDirection::Receivable,
+            partner_id: None,
+            source_document_type: "sales_order".into(),
+            source_document_id: new_id(),
+            amount: Money::new(Decimal::from(amount), "amount").unwrap(),
+            settled_amount: Money::new(Decimal::from(settled_amount), "settled").unwrap(),
+            status,
+            due_date: None,
+            version: 1,
+        };
+        let mut tx = server.db.begin().await.unwrap();
+        tx.insert_finance_document(&document).await.unwrap();
+        tx.commit().await.unwrap();
+        document
+    }
+
+    #[tokio::test]
+    async fn finance_void_is_scoped_idempotent_audited_and_aging_aware() {
+        let server = spawn_server().await;
+        let path = format!("/api/v1/finance/documents/{}/void", server.document_id);
+        let body = r#"{"expected_version":1,"reason":"重复登记，作废"}"#;
+        let today = time::OffsetDateTime::now_utc().date();
+        let tomorrow = today + time::Duration::days(1);
+
+        for role in [
+            "finance_view",
+            "finance_payment_only",
+            "finance_reversal_only",
+            "finance_manage_limited",
+            "finance_manage_no_amount",
+            "sales",
+            "warehouse",
+        ] {
+            assert_forbidden(
+                &request(
+                    &server,
+                    "POST",
+                    &path,
+                    role,
+                    Some(body),
+                    Some(&format!("void-denied-{role}")),
+                )
+                .await,
+            );
+        }
+        assert_eq!(
+            request(&server, "POST", &path, "admin", Some(body), None)
+                .await
+                .status,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            request(
+                &server,
+                "POST",
+                &path,
+                "admin",
+                Some(r#"{"expected_version":1,"reason":"  "}"#),
+                Some("void-blank-reason"),
+            )
+            .await
+            .status,
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+
+        let stale_document =
+            insert_document(&server, "FIN-STALE-VOID", 40, 0, FinanceStatus::Open).await;
+        let stale_path = format!("/api/v1/finance/documents/{}/void", stale_document.id);
+        assert_eq!(
+            request(
+                &server,
+                "POST",
+                &stale_path,
+                "admin",
+                Some(r#"{"expected_version":0,"reason":"过期版本"}"#),
+                Some("void-stale"),
+            )
+            .await
+            .status,
+            StatusCode::CONFLICT
+        );
+        let documents = assert_ok(
+            &request(
+                &server,
+                "GET",
+                "/api/v1/finance/documents",
+                "finance_view",
+                None,
+                None,
+            )
+            .await,
+        );
+        let stale = documents
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|document| document["id"] == stale_document.id.to_string())
+            .unwrap();
+        assert_eq!(stale["status"], "open");
+        assert_eq!(stale["version"], 1);
+        assert!(server
+            .db
+            .list_audit_events(
+                server.company.tenant_id,
+                "finance_document",
+                stale_document.id,
+            )
+            .await
+            .unwrap()
+            .is_empty());
+
+        let voided = assert_ok(
+            &request(
+                &server,
+                "POST",
+                &path,
+                "admin",
+                Some(body),
+                Some("finance-void-success"),
+            )
+            .await,
+        );
+        assert_eq!(voided["status"], "void");
+        assert_eq!(voided["version"], 2);
+        assert_eq!(voided["amount"], "100");
+        assert_eq!(voided["settled_amount"], "0");
+
+        let replay = assert_ok(
+            &request(
+                &server,
+                "POST",
+                &path,
+                "admin",
+                Some(body),
+                Some("finance-void-success"),
+            )
+            .await,
+        );
+        assert_eq!(replay, voided);
+        assert_eq!(
+            request(
+                &server,
+                "POST",
+                &path,
+                "admin",
+                Some(r#"{"expected_version":1,"reason":"不同原因"}"#),
+                Some("finance-void-success"),
+            )
+            .await
+            .status,
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
+            request(
+                &server,
+                "POST",
+                &path,
+                "admin",
+                Some(r#"{"expected_version":2,"reason":"再次作废"}"#),
+                Some("finance-void-again"),
+            )
+            .await
+            .status,
+            StatusCode::CONFLICT
+        );
+
+        let audits = server
+            .db
+            .list_audit_events(
+                server.company.tenant_id,
+                "finance_document",
+                server.document_id,
+            )
+            .await
+            .unwrap();
+        assert_eq!(audits.len(), 1);
+        assert_eq!(audits[0].action, "finance.document_voided");
+        assert_eq!(audits[0].actor_user_id, Some(server.admin_user_id));
+        assert_eq!(audits[0].detail["reason"], "重复登记，作废");
+        assert_eq!(audits[0].detail["previous_version"], 1);
+        assert_eq!(audits[0].detail["version"], 2);
+        let outbox = server
+            .db
+            .list_outbox_events(server.company.tenant_id, "finance.document_voided")
+            .await
+            .unwrap();
+        assert_eq!(outbox.len(), 1);
+        assert_eq!(
+            outbox[0].payload["finance_document_id"],
+            server.document_id.to_string()
+        );
+        assert_eq!(outbox[0].payload["reason"], "重复登记，作废");
+
+        let partial = insert_document(
+            &server,
+            "FIN-PARTIAL-VOID",
+            100,
+            30,
+            FinanceStatus::PartiallySettled,
+        )
+        .await;
+        let settled = insert_document(
+            &server,
+            "FIN-SETTLED-VOID",
+            100,
+            100,
+            FinanceStatus::Settled,
+        )
+        .await;
+        let credit = insert_document(&server, "FIN-CREDIT-VOID", -10, 0, FinanceStatus::Open).await;
+        for (document, key) in [
+            (partial, "void-partial"),
+            (settled, "void-settled"),
+            (credit, "void-credit"),
+        ] {
+            let path = format!("/api/v1/finance/documents/{}/void", document.id);
+            let body = format!(r#"{{"expected_version":1,"reason":"不允许的作废"}}"#,);
+            assert_eq!(
+                request(&server, "POST", &path, "admin", Some(&body), Some(key),)
+                    .await
+                    .status,
+                StatusCode::CONFLICT
+            );
+            assert!(server
+                .db
+                .list_audit_events(server.company.tenant_id, "finance_document", document.id,)
+                .await
+                .unwrap()
+                .is_empty());
+        }
+
+        let today = today.to_string();
+        let tomorrow = tomorrow.to_string();
+        let today_aging = assert_ok(
+            &request(
+                &server,
+                "GET",
+                &format!("/api/v1/finance/aging?as_of={today}"),
+                "finance_view",
+                None,
+                None,
+            )
+            .await,
+        );
+        assert!(today_aging["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["document"]["id"] == server.document_id.to_string()));
+        let tomorrow_aging = assert_ok(
+            &request(
+                &server,
+                "GET",
+                &format!("/api/v1/finance/aging?as_of={tomorrow}"),
+                "finance_view",
+                None,
+                None,
+            )
+            .await,
+        );
+        assert!(!tomorrow_aging["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["document"]["id"] == server.document_id.to_string()));
     }
 
     #[tokio::test]

@@ -45,6 +45,11 @@ pub struct CablePilotApp {
     pub error: Option<SharedString>,
     pub(crate) auto_backup: AutoBackupState,
     pub(crate) data_operation: DataOperation,
+    pub(crate) diagnostics_busy: bool,
+    pub(crate) license_status: crate::license::LicenseStatus,
+    pub(crate) license_loaded: bool,
+    pub(crate) license_load_started: bool,
+    pub(crate) update: crate::update::UpdateState,
     auto_backup_task_started: bool,
     auto_backup_wakeup: Arc<Notify>,
     _window_subscription: Option<Subscription>,
@@ -61,6 +66,11 @@ impl CablePilotApp {
             error: None,
             auto_backup: AutoBackupState::default(),
             data_operation: DataOperation::Idle,
+            diagnostics_busy: false,
+            license_status: crate::license::LicenseStatus::default(),
+            license_loaded: false,
+            license_load_started: false,
+            update: crate::update::UpdateState::default(),
             auto_backup_task_started: false,
             auto_backup_wakeup: Arc::new(Notify::new()),
             _window_subscription: None,
@@ -146,6 +156,10 @@ impl CablePilotApp {
         let Some(workbench) = self.workbench.as_mut() else {
             return;
         };
+        if workbench.reel_asset_form.unknown_write.is_some() {
+            workbench.set_error("请先重试结果未知的盘具写请求，再切换页面");
+            return;
+        }
         if !tab.is_available(&workbench.access) {
             workbench.set_error("当前账号无权使用此功能，请联系管理员分配角色。");
             return;
@@ -162,6 +176,10 @@ impl CablePilotApp {
         let Some(workbench) = self.workbench.as_mut() else {
             return;
         };
+        if workbench.reel_asset_form.unknown_write.is_some() {
+            workbench.set_error("请先重试结果未知的盘具写请求，再关闭页面");
+            return;
+        }
         if workbench.open_tabs.len() == 1 {
             workbench.set_notice("至少保留一个工作标签");
             return;
@@ -181,6 +199,10 @@ impl CablePilotApp {
         let Some(workbench) = self.workbench.as_mut() else {
             return;
         };
+        if workbench.reel_asset_form.unknown_write.is_some() {
+            workbench.set_error("请先重试结果未知的盘具写请求，再切换页面");
+            return;
+        }
         let current = workbench
             .open_tabs
             .iter()
@@ -433,6 +455,7 @@ impl CablePilotApp {
 impl Render for CablePilotApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.ensure_auto_backup_task(cx);
+        self.ensure_auto_update_check(cx);
         let page = match self.page {
             Page::SetupWizard => setup_wizard::render(self, window, cx).into_any_element(),
             Page::Workbench if self.workbench.is_some() => {

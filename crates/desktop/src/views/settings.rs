@@ -4,8 +4,10 @@ use crate::app::{CablePilotApp, DataOperation, Page};
 use crate::backup;
 use crate::config::{self, LocalConfig, SoloOperator};
 use crate::theme::{self, color};
+use crate::views::reel_asset;
 use crate::views::setup_wizard::state::WizardState;
 use crate::workbench::{finish_action, section_title};
+use cablepilot_core::domain::identity::permission;
 use cablepilot_core::AppError;
 use gpui_kit::assets::IconName;
 use gpui_kit::base::Disableable;
@@ -14,7 +16,7 @@ use gpui_kit::*;
 
 pub fn render(
     app: &mut CablePilotApp,
-    _window: &mut Window,
+    window: &mut Window,
     cx: &mut Context<CablePilotApp>,
 ) -> AnyElement {
     let wb = app.workbench.as_ref().expect("工作台未初始化");
@@ -64,6 +66,8 @@ pub fn render(
         )
     };
 
+    let update_section = crate::update::settings_section(app, window, cx);
+    let license_section = license_section(app, is_business, cx);
     let operator_section = if is_business {
         div().into_any_element()
     } else {
@@ -109,9 +113,13 @@ pub fn render(
             ],
         ))
         .child(section("连接维护", vec![reconnect]))
+        .child(license_section)
+        .child(update_section)
+        .child(reel_asset_settings_section(app, cx))
         .child(mobile_section(app, is_business, cx))
         .child(operator_section)
         .child(section("数据与备份", data_actions(app, is_business, cx)))
+        .child(diagnostics_section(app, is_business, cx))
         .child(section(
             "使用方式",
             vec![action_row(
@@ -133,6 +141,157 @@ pub fn render(
             )],
         ))
         .into_any_element()
+}
+
+fn license_section(
+    app: &mut CablePilotApp,
+    is_business: bool,
+    cx: &mut Context<CablePilotApp>,
+) -> AnyElement {
+    if !app.license_load_started {
+        app.license_load_started = true;
+        let runtime = app.runtime.clone();
+        cx.spawn(async move |view, cx| {
+            let status =
+                cx.background_spawn(runtime.spawn(async move {
+                    crate::license::load_at(time::OffsetDateTime::now_utc())
+                }))
+                .await
+                .unwrap_or_default();
+            let _ = view.update(cx, |app, cx| {
+                app.license_status = status;
+                app.license_loaded = true;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    let edition = if is_business {
+        cablepilot_core::domain::edition::Edition::Business
+    } else {
+        cablepilot_core::domain::edition::Edition::Solo
+    };
+    let status = app.license_status.clone();
+    let status_text = if app.license_loaded {
+        crate::license::status_text(&status, edition)
+    } else {
+        "正在读取本机许可…".to_string()
+    };
+    section(
+        "版本与许可",
+        vec![
+            info_row("当前版本", status_text),
+            info_row("许可文件", crate::license::path().display().to_string()),
+            action_row(
+                "导入许可",
+                "导入本地 JSON 许可文件；不影响业务数据访问、备份和导出。高级功能仍须服务端校验。",
+                Button::new("settings-import-license")
+                    .icon(IconName::Upload)
+                    .label("导入许可文件")
+                    .ghost()
+                    .compact()
+                    .on_click(cx.listener(|app, _, _, cx| {
+                        let Some(source) = rfd::FileDialog::new()
+                            .add_filter("CablePilot 许可", &["json"])
+                            .set_title("导入 CablePilot 许可文件")
+                            .pick_file()
+                        else {
+                            return;
+                        };
+                        let runtime = app.runtime.clone();
+                        app.license_load_started = true;
+                        cx.spawn(async move |view, cx| {
+                            let result = cx
+                                .background_spawn(
+                                    runtime.spawn(async move { crate::license::import(&source) }),
+                                )
+                                .await
+                                .unwrap_or_else(|_| Err("许可导入任务异常退出".to_string()));
+                            let _ = view.update(cx, |app, cx| {
+                                match result {
+                                    Ok(license) => {
+                                        let message = format!(
+                                            "已导入 {} 版本许可，接收方：{}",
+                                            license.edition.label(),
+                                            license.licensee
+                                        );
+                                        app.license_status = crate::license::LicenseStatus {
+                                            license: Some(license),
+                                            error: None,
+                                        };
+                                        app.license_loaded = true;
+                                        if let Some(workbench) = app.workbench.as_mut() {
+                                            workbench.set_notice(message);
+                                        }
+                                    }
+                                    Err(error) => {
+                                        if let Some(workbench) = app.workbench.as_mut() {
+                                            workbench.set_error(error);
+                                        }
+                                    }
+                                }
+                                cx.notify();
+                            });
+                        })
+                        .detach();
+                    })),
+            ),
+        ],
+    )
+    .into_any_element()
+}
+
+fn reel_asset_settings_section(app: &CablePilotApp, cx: &mut Context<CablePilotApp>) -> AnyElement {
+    let wb = app.workbench.as_ref().expect("工作台未初始化");
+    let enabled = wb.reel_asset_settings.reel_asset_lending;
+    let can_admin = wb.access.can(permission::ADMIN_MANAGE);
+    let can_view = wb.access.can(permission::INVENTORY_VIEW);
+    let pending = wb.reel_asset_form.pending_settings.has_request();
+    let row = if !can_view {
+        note_row("当前账号没有库存查看权限，不能读取盘具借还开关。").into_any_element()
+    } else {
+        action_row(
+            "盘具借还",
+            "启用后显示盘具资产导航；借出收押金，归还退款，遗失或报废没收押金。默认关闭。",
+            Button::new("settings-reel-asset-lending")
+                .icon(if enabled {
+                    IconName::Check
+                } else {
+                    IconName::RefreshCw
+                })
+                .label(if !can_admin {
+                    "仅管理员可修改"
+                } else if pending {
+                    "重试保存开关"
+                } else if enabled {
+                    "关闭盘具借还"
+                } else {
+                    "开启盘具借还"
+                })
+                .ghost()
+                .compact()
+                .disabled(!can_admin)
+                .on_click(cx.listener(|app, _, _, cx| {
+                    reel_asset::toggle_settings_from_ui(app, cx);
+                })),
+        )
+        .into_any_element()
+    };
+    section(
+        "盘具借还与押金",
+        vec![
+            info_row(
+                "当前开关",
+                if enabled {
+                    "已开启".to_string()
+                } else {
+                    "已关闭（默认）".to_string()
+                },
+            ),
+            row,
+        ],
+    )
+    .into_any_element()
 }
 
 fn mobile_section(
@@ -689,6 +848,88 @@ fn data_actions(
             })),
     ));
     rows
+}
+
+fn diagnostics_section(
+    app: &CablePilotApp,
+    is_business: bool,
+    cx: &mut Context<CablePilotApp>,
+) -> AnyElement {
+    let busy = app.diagnostics_busy || app.data_operation != DataOperation::Idle;
+    section(
+        "诊断",
+        vec![action_row(
+            "本机诊断",
+            "选择保存位置后，在本机生成仅含系统元数据的 ZIP；不会上传。",
+            Button::new("settings-export-diagnostics")
+                .icon(IconName::Download)
+                .label(if busy {
+                    "正在生成…"
+                } else {
+                    "导出诊断"
+                })
+                .compact()
+                .disabled(busy)
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    if app.diagnostics_busy || app.data_operation != DataOperation::Idle {
+                        return;
+                    }
+                    // 必须先由用户通过原生另存为对话框明确选择输出路径。
+                    let Some(target) = rfd::FileDialog::new()
+                        .add_filter("CablePilot 诊断", &["zip"])
+                        .set_file_name("cablepilot-diagnostics.zip")
+                        .set_title("保存 CablePilot 本机诊断")
+                        .save_file()
+                    else {
+                        return;
+                    };
+                    let mode = if is_business {
+                        cablepilot_core::domain::deployment::DeploymentMode::Business
+                    } else {
+                        cablepilot_core::domain::deployment::DeploymentMode::Solo
+                    };
+                    let runtime = app
+                        .workbench
+                        .as_ref()
+                        .expect("工作台未初始化")
+                        .runtime
+                        .clone();
+                    app.diagnostics_busy = true;
+                    cx.notify();
+                    cx.spawn(async move |view, cx| {
+                        let result = cx
+                            .background_spawn(runtime.spawn(async move {
+                                let license =
+                                    crate::license::load_at(time::OffsetDateTime::now_utc());
+                                crate::diagnostics::export(target.clone(), mode, license).await
+                            }))
+                            .await
+                            .unwrap_or_else(|_| Err("诊断导出任务异常退出".to_string()));
+                        let _ = view.update(cx, |app, cx| {
+                            app.diagnostics_busy = false;
+                            match result {
+                                Ok(()) => {
+                                    if let Some(workbench) = app.workbench.as_mut() {
+                                        workbench.set_notice(format!(
+                                            "诊断已保存：{}",
+                                            target.display()
+                                        ));
+                                    }
+                                }
+                                Err(error) => {
+                                    if let Some(workbench) = app.workbench.as_mut() {
+                                        workbench.set_error(format!("导出诊断失败：{error}"));
+                                    }
+                                }
+                            }
+                            cx.notify();
+                        });
+                    })
+                    .detach();
+                })),
+        )],
+    )
+    .into_any_element()
 }
 
 fn section(title: &'static str, rows: Vec<AnyElement>) -> impl IntoElement {

@@ -4,7 +4,9 @@
 //! accepted 可转销售订单，转单后为 converted。当前没有定价策略引擎，显式提交报价时保守地一律进入待审批。
 //! 价格快照在行上（unit_price），历史报价保留当时价格。
 
-use crate::domain::ids::{DocumentId, OrganizationId, PartnerId, SkuId, TenantId, WarehouseId};
+use crate::domain::ids::{
+    DocumentId, OrganizationId, PartnerId, SkuId, TeamId, TenantId, UserId, WarehouseId,
+};
 use crate::domain::quantity::Money;
 use crate::domain::DomainError;
 use rust_decimal::Decimal;
@@ -71,6 +73,11 @@ pub struct SalesQuote {
     pub document_no: String,
     pub customer_id: PartnerId,
     pub warehouse_id: WarehouseId,
+    /// 创建时写入认证用户；历史数据为 None，不会因负责人规则自动获权。
+    #[serde(default)]
+    pub owner_user_id: Option<UserId>,
+    #[serde(default)]
+    pub team_id: Option<TeamId>,
     pub document_date: String,
     /// 报价有效期（YYYY-MM-DD），过期不能转订单。
     pub valid_until: Option<String>,
@@ -234,6 +241,8 @@ mod tests {
             document_no: "QT-TEST".into(),
             customer_id: new_id(),
             warehouse_id: new_id(),
+            owner_user_id: None,
+            team_id: None,
             document_date: "2026-01-01".into(),
             valid_until: None,
             status,

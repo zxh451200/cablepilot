@@ -4,7 +4,9 @@
 //! 写操作都在 `Transaction` 里完成，`commit` 之前任何一步出错都会整体回滚（Drop 时回滚）。
 
 use crate::domain::attachment::{Attachment, AttachmentSourceType};
-use crate::domain::background::{BackgroundJob, BackgroundJobLease, BackgroundJobStatus};
+use crate::domain::background::{
+    BackgroundJob, BackgroundJobHealth, BackgroundJobLease, BackgroundJobStatus,
+};
 use crate::domain::finance::{FinancePayment, PaymentAllocation};
 use crate::domain::fulfillment::{
     FulfillmentDeliveryLine, FulfillmentPlan, FulfillmentPlanLine, PickScanEvent, PickingTask,
@@ -23,7 +25,8 @@ use crate::domain::invoice::{
     InvoiceHandoffAttempt, InvoiceRequest, InvoiceRequestSource, InvoiceRequestSourceType,
 };
 use crate::domain::location::{
-    ReelLocationMove, WarehouseLocation, WarehouseLocationId, WarehouseRack,
+    ReelLocationMove, WarehouseLocation, WarehouseLocationId, WarehouseRack, WarehouseZone,
+    WarehouseZoneId,
 };
 use crate::domain::master::{Company, Sku, Warehouse};
 use crate::domain::opening_stock::{OpeningStockBatch, OpeningStockLine};
@@ -38,6 +41,9 @@ use crate::domain::quality::{QualityInspection, QualityInspectionStatus};
 use crate::domain::quantity::Money;
 use crate::domain::quote::{SalesQuote, SalesQuoteLine};
 use crate::domain::reel::CableReel;
+use crate::domain::reel_asset::{
+    CompanySettings, ReelAsset, ReelAssetDeposit, ReelAssetEvent, ReelAssetState,
+};
 use crate::domain::reservation::StockReservation;
 use crate::domain::sales::{
     LegacySalesDeliveryAudit, SalesDelivery, SalesDeliveryLine, SalesOrder, SalesOrderLine,
@@ -239,14 +245,42 @@ pub trait InvoiceDatabase: Send + Sync {
     ) -> Result<Vec<ExternalInvoiceEvent>, AppError>;
 }
 
+/// 盘具资产、押金台账与企业开关的只读查询。
+/// 与开票查询一样独立成 supertrait，两个数据库可以在各自模块中实现。
+#[async_trait]
+pub trait ReelAssetDatabase: Send + Sync {
+    async fn get_company_settings(&self, tenant_id: TenantId) -> Result<CompanySettings, AppError>;
+    async fn list_reel_assets(
+        &self,
+        tenant_id: TenantId,
+        organization_id: OrganizationId,
+    ) -> Result<Vec<ReelAssetState>, AppError>;
+    async fn get_reel_asset(
+        &self,
+        tenant_id: TenantId,
+        organization_id: OrganizationId,
+        asset_id: DocumentId,
+    ) -> Result<Option<ReelAssetState>, AppError>;
+    async fn partner_exists(
+        &self,
+        tenant_id: TenantId,
+        partner_id: PartnerId,
+    ) -> Result<bool, AppError>;
+}
+
 /// 数据库连接（连接池）。只读查询直接在这里，写操作先 `begin()`。
 #[async_trait]
-pub trait Database: Send + Sync + InvoiceDatabase {
+pub trait Database: Send + Sync + InvoiceDatabase + ReelAssetDatabase {
     /// SQLite 实现必须使用 BEGIN IMMEDIATE；PostgreSQL 写事务由本 trait 的
     /// `*_for_update` 契约使用 SELECT ... FOR UPDATE，并按单据→盘号→余额→成本层加锁。
     async fn begin(&self) -> Result<Box<dyn Transaction>, AppError>;
 
     fn knowledge_store(&self) -> Option<Arc<dyn crate::services::knowledge::KnowledgeStore>> {
+        None
+    }
+
+    /// AI 租户用量控制的生产存储；未实现时运行时必须拒绝 AI 请求，不能退回进程内计数。
+    fn ai_usage_store(&self) -> Option<Arc<dyn crate::ai_control::AiUsageStore>> {
         None
     }
 
@@ -371,6 +405,12 @@ pub trait Database: Send + Sync + InvoiceDatabase {
         batch_id: DocumentId,
     ) -> Result<Vec<OpeningStockLine>, AppError>;
     async fn list_reel_codes(&self, tenant_id: TenantId) -> Result<Vec<String>, AppError>;
+    async fn list_warehouse_zones(
+        &self,
+        tenant_id: TenantId,
+        organization_id: OrganizationId,
+        warehouse_id: WarehouseId,
+    ) -> Result<Vec<WarehouseZone>, AppError>;
     async fn list_warehouse_racks(
         &self,
         tenant_id: TenantId,
@@ -487,6 +527,7 @@ pub trait Database: Send + Sync + InvoiceDatabase {
         retryable: bool,
     ) -> Result<bool, AppError>;
     async fn outbox_stats(&self, tenant_id: TenantId) -> Result<OutboxStats, AppError>;
+    async fn outbox_health_stats(&self, tenant_id: TenantId) -> Result<OutboxStats, AppError>;
     async fn get_background_job(
         &self,
         tenant_id: TenantId,
@@ -500,6 +541,12 @@ pub trait Database: Send + Sync + InvoiceDatabase {
         status: Option<BackgroundJobStatus>,
         limit: i64,
     ) -> Result<Vec<BackgroundJob>, AppError>;
+    async fn failed_background_jobs_health(
+        &self,
+        tenant_id: TenantId,
+        organization_id: OrganizationId,
+        limit: i64,
+    ) -> Result<Vec<BackgroundJobHealth>, AppError>;
     async fn find_background_job_by_idempotency(
         &self,
         tenant_id: TenantId,
@@ -646,7 +693,8 @@ pub trait Database: Send + Sync + InvoiceDatabase {
     /// 快照时点前已存在的组织内单据，以及该时点分配流水净已结金额。
     ///
     /// `snapshot_before` 是不含边界的时间上界；余额只由分配流水汇总，
-    /// 不得回退使用 `finance_documents.settled_amount` 当前投影。
+    /// 不得回退使用 `finance_documents.settled_amount` 当前投影。已知的晚于
+    /// 该边界的作废不会影响历史状态；旧数据 `voided_at IS NULL` 时保守保持作废。
     async fn list_finance_document_snapshots_as_of(
         &self,
         tenant_id: TenantId,
@@ -829,9 +877,45 @@ pub trait InvoiceTransaction: Send {
     ) -> Result<Money, AppError>;
 }
 
+/// 盘具资产聚合的事务性写方法。资产、内嵌押金投影与只追加事件必须同一事务保存。
+#[async_trait]
+pub trait ReelAssetTransaction: Send {
+    async fn insert_reel_asset(
+        &mut self,
+        asset: &ReelAsset,
+        deposit: &ReelAssetDeposit,
+        events: &[ReelAssetEvent],
+    ) -> Result<(), AppError>;
+    async fn save_reel_asset(
+        &mut self,
+        state: &ReelAssetState,
+        expected_version: i64,
+    ) -> Result<(), AppError>;
+    async fn lock_reel_asset(
+        &mut self,
+        tenant_id: TenantId,
+        organization_id: OrganizationId,
+        asset_id: DocumentId,
+    ) -> Result<Option<ReelAssetState>, AppError>;
+    async fn lock_company_settings(
+        &mut self,
+        tenant_id: TenantId,
+    ) -> Result<Option<CompanySettings>, AppError>;
+    async fn update_company_settings(
+        &mut self,
+        settings: &CompanySettings,
+        expected_version: i64,
+    ) -> Result<(), AppError>;
+    async fn partner_exists(
+        &mut self,
+        tenant_id: TenantId,
+        partner_id: PartnerId,
+    ) -> Result<bool, AppError>;
+}
+
 /// 一个数据库事务。库存相关写方法由统一库存服务调用。
 #[async_trait]
-pub trait Transaction: Send + InvoiceTransaction {
+pub trait Transaction: Send + InvoiceTransaction + ReelAssetTransaction {
     /// 登记幂等键；同一个键但请求内容不同时返回 `AppError::Conflict`。
     async fn claim_idempotency(
         &mut self,
@@ -875,6 +959,8 @@ pub trait Transaction: Send + InvoiceTransaction {
         import_job_id: DocumentId,
         rows: &[ImportRow],
     ) -> Result<(), AppError>;
+    /// Appends one bounded scan batch without replacing rows from earlier batches.
+    async fn insert_import_rows(&mut self, rows: &[ImportRow]) -> Result<(), AppError>;
     async fn update_import_rows(
         &mut self,
         import_job_id: DocumentId,
@@ -1140,7 +1226,43 @@ pub trait Transaction: Send + InvoiceTransaction {
         order: &TransferOrder,
         lines: &[TransferOrderLine],
     ) -> Result<(), AppError>;
+    async fn insert_warehouse_zone(&mut self, zone: &WarehouseZone) -> Result<(), AppError>;
+    async fn get_warehouse_zone(
+        &mut self,
+        tenant_id: TenantId,
+        organization_id: OrganizationId,
+        warehouse_id: WarehouseId,
+        zone_id: WarehouseZoneId,
+    ) -> Result<Option<WarehouseZone>, AppError>;
+    async fn find_warehouse_zone_for_update(
+        &mut self,
+        tenant_id: TenantId,
+        organization_id: OrganizationId,
+        warehouse_id: WarehouseId,
+        zone_id: WarehouseZoneId,
+    ) -> Result<Option<WarehouseZone>, AppError>;
+    /// 按区域当前版本 CAS 更新名称、类型和状态。
+    async fn update_warehouse_zone(
+        &mut self,
+        zone: &WarehouseZone,
+        expected_version: i64,
+    ) -> Result<(), AppError>;
+    /// 停用前检查区域内是否仍有盘号，避免把已分配盘号留在停用区域。
+    async fn warehouse_zone_has_reels(
+        &mut self,
+        tenant_id: TenantId,
+        organization_id: OrganizationId,
+        warehouse_id: WarehouseId,
+        zone_id: WarehouseZoneId,
+    ) -> Result<bool, AppError>;
     async fn insert_warehouse_rack(&mut self, rack: &WarehouseRack) -> Result<(), AppError>;
+    async fn get_warehouse_rack(
+        &mut self,
+        tenant_id: TenantId,
+        organization_id: OrganizationId,
+        warehouse_id: WarehouseId,
+        rack_id: crate::domain::location::WarehouseRackId,
+    ) -> Result<Option<WarehouseRack>, AppError>;
     async fn insert_warehouse_location(
         &mut self,
         location: &WarehouseLocation,
@@ -1460,6 +1582,15 @@ pub trait Transaction: Send + InvoiceTransaction {
         &mut self,
         document: &FinanceDocument,
         expected_version: i64,
+    ) -> Result<(), AppError>;
+    /// 作废财务单据并持久化准确时间；只允许未核销、无分配历史的正向单据按版本转换。
+    async fn mark_finance_document_void(
+        &mut self,
+        tenant_id: TenantId,
+        organization_id: OrganizationId,
+        document_id: DocumentId,
+        expected_version: i64,
+        voided_at: OffsetDateTime,
     ) -> Result<(), AppError>;
     /// 锁定收付款头并读取全部分配；PostgreSQL 使用 FOR UPDATE。
     async fn find_finance_payment_for_update(

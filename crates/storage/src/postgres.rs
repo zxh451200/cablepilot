@@ -18,7 +18,8 @@ use cablepilot_core::domain::fulfillment::{
 };
 use cablepilot_core::domain::identity::{
     permission, AccessEffect, AuthContext, AuthorizationPolicy, DataScopeRule, FieldPermissionRule,
-    ManagedUser, Role, ScopeType, SessionInfo, SessionKind, UserAccount, UserStatus,
+    ManagedUser, Role, ScopeType, SessionInfo, SessionKind, Team, TeamStatus, UserAccount,
+    UserStatus,
 };
 use cablepilot_core::domain::ids::{DocumentId, OrganizationId, TenantId, UserId};
 use cablepilot_core::domain::import::{ImportJob, ImportRow, ImportStatus, ImportTarget};
@@ -27,7 +28,8 @@ use cablepilot_core::domain::inventory::{
     TransferOrder, TransferOrderLine, TransferOrderStatus,
 };
 use cablepilot_core::domain::location::{
-    ReelLocationMove, ReelLocationMoveStatus, WarehouseLocation, WarehouseLocationId, WarehouseRack,
+    ReelLocationMove, ReelLocationMoveStatus, WarehouseLocation, WarehouseLocationId,
+    WarehouseRack, WarehouseZone, WarehouseZoneId, WarehouseZoneType,
 };
 use cablepilot_core::domain::master::{Company, Sku, SkuStatus, Warehouse};
 use cablepilot_core::domain::opening_stock::{OpeningStockBatch, OpeningStockLine};
@@ -273,6 +275,8 @@ struct SalesOrderRow {
     document_no: String,
     customer_id: Uuid,
     warehouse_id: Uuid,
+    owner_user_id: Option<Uuid>,
+    team_id: Option<Uuid>,
     document_date: String,
     status: String,
     approval_status: String,
@@ -297,6 +301,8 @@ impl SalesOrderRow {
             document_no: self.document_no,
             customer_id: self.customer_id,
             warehouse_id: self.warehouse_id,
+            owner_user_id: self.owner_user_id,
+            team_id: self.team_id,
             document_date: self.document_date,
             status,
             approval_status,
@@ -942,6 +948,8 @@ struct SalesQuoteRow {
     document_no: String,
     customer_id: Uuid,
     warehouse_id: Uuid,
+    owner_user_id: Option<Uuid>,
+    team_id: Option<Uuid>,
     document_date: String,
     valid_until: Option<String>,
     status: String,
@@ -962,6 +970,8 @@ impl SalesQuoteRow {
             document_no: self.document_no,
             customer_id: self.customer_id,
             warehouse_id: self.warehouse_id,
+            owner_user_id: self.owner_user_id,
+            team_id: self.team_id,
             document_date: self.document_date,
             valid_until: self.valid_until,
             status,
@@ -1379,6 +1389,25 @@ struct FinanceDocumentSnapshotRow {
     #[sqlx(flatten)]
     document: FinanceDocumentRow,
     settled_amount: Decimal,
+    voided_at: Option<OffsetDateTime>,
+}
+
+impl FinanceDocumentSnapshotRow {
+    fn into_snapshot(
+        self,
+        snapshot_before: OffsetDateTime,
+    ) -> Result<(FinanceDocument, Money), AppError> {
+        let mut document = self.document.into_document()?;
+        // A known later void must not leak into history. NULL legacy void times
+        // stay Void at every boundary because their actual status is unknown.
+        if document.status == FinanceStatus::Void
+            && self.voided_at.is_some_and(|at| at >= snapshot_before)
+        {
+            document.status = FinanceStatus::Open;
+        }
+        let settled = Money::new(self.settled_amount, "settled_snapshot").map_err(invalid_data)?;
+        Ok((document, settled))
+    }
 }
 
 #[derive(sqlx::FromRow)]
@@ -1587,6 +1616,32 @@ impl RoleRow {
             version: self.version,
             deleted_at: self.deleted_at,
         }
+    }
+}
+
+#[derive(sqlx::FromRow)]
+struct TeamRow {
+    id: Uuid,
+    tenant_id: Uuid,
+    team_code: String,
+    team_name: String,
+    status: String,
+    version: i64,
+}
+
+impl TeamRow {
+    fn into_team(self, member_user_ids: Vec<UserId>) -> Result<Team, AppError> {
+        let status = TeamStatus::from_code(&self.status)
+            .ok_or_else(|| invalid_data(format!("未知团队状态 {}", self.status)))?;
+        Ok(Team {
+            id: self.id,
+            tenant_id: self.tenant_id,
+            team_code: self.team_code,
+            team_name: self.team_name,
+            status,
+            member_user_ids,
+            version: self.version,
+        })
     }
 }
 
@@ -1848,11 +1903,48 @@ impl ContactRow {
 }
 
 #[derive(sqlx::FromRow)]
+struct WarehouseZoneRow {
+    id: Uuid,
+    tenant_id: Uuid,
+    organization_id: Uuid,
+    warehouse_id: Uuid,
+    code: String,
+    name: String,
+    zone_type: String,
+    is_active: bool,
+    created_at: OffsetDateTime,
+    updated_at: OffsetDateTime,
+    version: i64,
+}
+
+impl WarehouseZoneRow {
+    fn into_zone(self) -> Result<WarehouseZone, AppError> {
+        let zone = WarehouseZone {
+            id: self.id,
+            tenant_id: self.tenant_id,
+            organization_id: self.organization_id,
+            warehouse_id: self.warehouse_id,
+            code: self.code,
+            name: self.name,
+            zone_type: WarehouseZoneType::from_code(&self.zone_type)
+                .ok_or_else(|| invalid_data("unknown warehouse zone type"))?,
+            is_active: self.is_active,
+            created_at: self.created_at,
+            updated_at: self.updated_at,
+            version: self.version,
+        };
+        zone.validate().map_err(invalid_data)?;
+        Ok(zone)
+    }
+}
+
+#[derive(sqlx::FromRow)]
 struct WarehouseRackRow {
     id: Uuid,
     tenant_id: Uuid,
     organization_id: Uuid,
     warehouse_id: Uuid,
+    zone_id: Option<Uuid>,
     code: String,
     name: String,
     is_active: bool,
@@ -1865,6 +1957,7 @@ impl WarehouseRackRow {
             tenant_id: self.tenant_id,
             organization_id: self.organization_id,
             warehouse_id: self.warehouse_id,
+            zone_id: self.zone_id,
             code: self.code,
             name: self.name,
             is_active: self.is_active,
@@ -1881,6 +1974,7 @@ struct WarehouseLocationRow {
     organization_id: Uuid,
     warehouse_id: Uuid,
     rack_id: Uuid,
+    zone_id: Option<Uuid>,
     parent_id: Option<Uuid>,
     code: String,
     name: String,
@@ -1897,6 +1991,7 @@ impl WarehouseLocationRow {
             organization_id: self.organization_id,
             warehouse_id: self.warehouse_id,
             rack_id: self.rack_id,
+            zone_id: self.zone_id,
             parent_id: self.parent_id,
             code: self.code,
             name: self.name,
@@ -2712,10 +2807,13 @@ const SELECT_REEL: &str = "SELECT id, tenant_id, sku_id, warehouse_id, location_
     original_length_m, remaining_length_m, reserved_length_m, remaining_cost_value, \
     quality_status, reel_status, version FROM cable_reels";
 
-const SELECT_WAREHOUSE_RACK: &str = "SELECT id, tenant_id, organization_id, warehouse_id, \
+const SELECT_WAREHOUSE_ZONE: &str = "SELECT id, tenant_id, organization_id, warehouse_id, \
+    code, name, zone_type, is_active, created_at, updated_at, version FROM warehouse_zones";
+const SELECT_WAREHOUSE_RACK: &str =
+    "SELECT id, tenant_id, organization_id, warehouse_id, zone_id, \
     code, name, is_active FROM warehouse_racks";
 const SELECT_WAREHOUSE_LOCATION: &str = "SELECT id, tenant_id, organization_id, warehouse_id, \
-    rack_id, parent_id, code, name, location_type, picking_sequence, is_active FROM warehouse_locations";
+    rack_id, zone_id, parent_id, code, name, location_type, picking_sequence, is_active FROM warehouse_locations";
 const SELECT_REEL_LOCATION_MOVE: &str = "SELECT id, tenant_id, organization_id, warehouse_id, \
     document_no, reel_id, from_location_id, to_location_id, reason, created_by, created_at, updated_at, \
     status, posted_by, posted_at, version FROM reel_location_moves";
@@ -2864,6 +2962,10 @@ impl PostgresDatabase {
         crate::PostgresKnowledgeStore::new(self.pool.clone())
     }
 
+    pub fn ai_usage_store(&self) -> crate::PostgresAiUsageStore {
+        crate::PostgresAiUsageStore::new(self.pool.clone())
+    }
+
     /// 连接数据库并执行建表迁移。
     /// `url` 例如 `postgres://cablepilot:密码@127.0.0.1/cablepilot`。
     pub async fn connect(url: &str) -> Result<PostgresDatabase, AppError> {
@@ -2889,6 +2991,12 @@ impl Database for PostgresDatabase {
         &self,
     ) -> Option<std::sync::Arc<dyn cablepilot_core::services::knowledge::KnowledgeStore>> {
         Some(std::sync::Arc::new(self.knowledge_store()))
+    }
+
+    fn ai_usage_store(
+        &self,
+    ) -> Option<std::sync::Arc<dyn cablepilot_core::ai_control::AiUsageStore>> {
+        Some(std::sync::Arc::new(self.ai_usage_store()))
     }
 
     async fn begin(&self) -> Result<Box<dyn Transaction>, AppError> {
@@ -3238,6 +3346,24 @@ impl Database for PostgresDatabase {
             reels.push(row.into_reel()?);
         }
         Ok(reels)
+    }
+
+    async fn list_warehouse_zones(
+        &self,
+        tenant_id: Uuid,
+        organization_id: OrganizationId,
+        warehouse_id: Uuid,
+    ) -> Result<Vec<WarehouseZone>, AppError> {
+        let rows: Vec<WarehouseZoneRow> = sqlx::query_as(&format!(
+            "{SELECT_WAREHOUSE_ZONE} WHERE tenant_id = $1 AND organization_id = $2 AND warehouse_id = $3 ORDER BY code, id"
+        ))
+        .bind(tenant_id)
+        .bind(organization_id)
+        .bind(warehouse_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_err)?;
+        rows.into_iter().map(WarehouseZoneRow::into_zone).collect()
     }
 
     async fn list_warehouse_racks(
@@ -3832,6 +3958,14 @@ impl Database for PostgresDatabase {
             tx.commit().await.map_err(db_err)?;
             return Ok(None);
         }
+        let team_ids: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT tm.team_id FROM team_members tm JOIN teams t ON t.id = tm.team_id AND t.tenant_id = tm.tenant_id AND t.status = 'active' WHERE tm.tenant_id = $1 AND tm.user_id = $2 ORDER BY tm.team_id",
+        )
+        .bind(first.tenant_id)
+        .bind(first.user_id)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(db_err)?;
         tx.commit().await.map_err(db_err)?;
         Ok(Some(AuthContext {
             tenant_id: first.tenant_id,
@@ -3839,6 +3973,7 @@ impl Database for PostgresDatabase {
             display_name: first.display_name.clone(),
             permissions,
             authorization,
+            team_ids,
         }))
     }
 
@@ -4021,7 +4156,7 @@ impl Database for PostgresDatabase {
         tenant_id: Uuid,
     ) -> Result<Vec<(SalesOrder, Vec<SalesOrderLine>)>, AppError> {
         let order_rows: Vec<SalesOrderRow> = sqlx::query_as(
-            "SELECT id, tenant_id, organization_id, document_no, customer_id, warehouse_id, document_date, status, approval_status, note, version FROM sales_orders WHERE tenant_id = $1 ORDER BY created_at DESC",
+            "SELECT id, tenant_id, organization_id, document_no, customer_id, warehouse_id, owner_user_id, team_id, document_date, status, approval_status, note, version FROM sales_orders WHERE tenant_id = $1 ORDER BY created_at DESC",
         )
         .bind(tenant_id)
         .fetch_all(&self.pool)
@@ -4111,7 +4246,7 @@ impl Database for PostgresDatabase {
         tenant_id: Uuid,
     ) -> Result<Vec<(SalesQuote, Vec<SalesQuoteLine>)>, AppError> {
         let quote_rows: Vec<SalesQuoteRow> = sqlx::query_as(
-            "SELECT id, tenant_id, organization_id, document_no, customer_id, warehouse_id, document_date, valid_until, status, note, version FROM sales_quotes WHERE tenant_id = $1 ORDER BY created_at DESC",
+            "SELECT id, tenant_id, organization_id, document_no, customer_id, warehouse_id, owner_user_id, team_id, document_date, valid_until, status, note, version FROM sales_quotes WHERE tenant_id = $1 ORDER BY created_at DESC",
         )
         .bind(tenant_id)
         .fetch_all(&self.pool)
@@ -4308,7 +4443,8 @@ impl Database for PostgresDatabase {
         let rows: Vec<FinanceDocumentSnapshotRow> = sqlx::query_as(
             "SELECT d.id, d.tenant_id, d.organization_id, d.document_no, d.direction, \
                     d.partner_id, d.source_document_type, d.source_document_id, d.amount, \
-                    COALESCE(SUM(a.amount), 0) AS settled_amount, d.status, d.due_date, d.version \
+                    COALESCE(SUM(a.amount), 0) AS settled_amount, d.status, d.due_date, d.version, \
+                    d.voided_at \
              FROM finance_documents d \
              LEFT JOIN finance_payment_allocations a \
                ON a.tenant_id = d.tenant_id AND a.organization_id = d.organization_id \
@@ -4325,12 +4461,7 @@ impl Database for PostgresDatabase {
         .await
         .map_err(db_err)?;
         rows.into_iter()
-            .map(|row| {
-                let document = row.document.into_document()?;
-                let settled =
-                    Money::new(row.settled_amount, "settled_snapshot").map_err(invalid_data)?;
-                Ok((document, settled))
-            })
+            .map(|row| row.into_snapshot(snapshot_before))
             .collect()
     }
 
@@ -4513,6 +4644,10 @@ impl Database for PostgresDatabase {
         PostgresDatabase::outbox_stats(self, tenant_id).await
     }
 
+    async fn outbox_health_stats(&self, tenant_id: TenantId) -> Result<OutboxStats, AppError> {
+        PostgresDatabase::outbox_health_stats(self, tenant_id).await
+    }
+
     async fn get_background_job(
         &self,
         tenant_id: TenantId,
@@ -4530,6 +4665,16 @@ impl Database for PostgresDatabase {
         limit: i64,
     ) -> Result<Vec<BackgroundJob>, AppError> {
         PostgresDatabase::list_background_jobs(self, tenant_id, organization_id, status, limit)
+            .await
+    }
+
+    async fn failed_background_jobs_health(
+        &self,
+        tenant_id: TenantId,
+        organization_id: OrganizationId,
+        limit: i64,
+    ) -> Result<Vec<cablepilot_core::domain::background::BackgroundJobHealth>, AppError> {
+        PostgresDatabase::failed_background_jobs_health(self, tenant_id, organization_id, limit)
             .await
     }
 
@@ -4609,6 +4754,44 @@ impl IdentityStore for PostgresDatabase {
     async fn begin_identity(&self) -> Result<Box<dyn IdentityTransaction>, AppError> {
         let tx = self.pool.begin().await.map_err(db_err)?;
         Ok(Box::new(PostgresTransaction { tx }))
+    }
+
+    async fn list_teams(&self, tenant_id: Uuid) -> Result<Vec<Team>, AppError> {
+        let rows: Vec<TeamRow> = sqlx::query_as(
+            "SELECT id, tenant_id, team_code, team_name, status, version FROM teams WHERE tenant_id = $1 ORDER BY team_code",
+        )
+        .bind(tenant_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_err)?;
+        let members: Vec<(Uuid, Uuid)> = sqlx::query_as(
+            "SELECT team_id, user_id FROM team_members WHERE tenant_id = $1 ORDER BY team_id, user_id",
+        )
+        .bind(tenant_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_err)?;
+        rows.into_iter()
+            .map(|row| {
+                let member_user_ids = members
+                    .iter()
+                    .filter(|(team_id, _)| *team_id == row.id)
+                    .map(|(_, user_id)| *user_id)
+                    .collect();
+                row.into_team(member_user_ids)
+            })
+            .collect()
+    }
+
+    async fn active_team_ids(&self, tenant_id: Uuid, user_id: Uuid) -> Result<Vec<Uuid>, AppError> {
+        Ok(sqlx::query_scalar(
+            "SELECT tm.team_id FROM team_members tm JOIN teams t ON t.id = tm.team_id AND t.tenant_id = tm.tenant_id AND t.status = 'active' WHERE tm.tenant_id = $1 AND tm.user_id = $2 ORDER BY tm.team_id",
+        )
+        .bind(tenant_id)
+        .bind(user_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_err)?)
     }
 
     async fn list_managed_users(&self, tenant_id: Uuid) -> Result<Vec<ManagedUser>, AppError> {
@@ -4941,6 +5124,129 @@ impl IdentityTransaction for PostgresTransaction {
         Ok(rows.into_iter().map(|(user_id,)| user_id).collect())
     }
 
+    async fn lock_team(
+        &mut self,
+        tenant_id: Uuid,
+        team_id: Uuid,
+    ) -> Result<Option<Team>, AppError> {
+        let row: Option<TeamRow> = sqlx::query_as(
+            "SELECT id, tenant_id, team_code, team_name, status, version FROM teams WHERE tenant_id = $1 AND id = $2 FOR UPDATE",
+        )
+        .bind(tenant_id)
+        .bind(team_id)
+        .fetch_optional(&mut *self.tx)
+        .await
+        .map_err(db_err)?;
+        let Some(row) = row else { return Ok(None) };
+        let member_user_ids: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT user_id FROM team_members WHERE tenant_id = $1 AND team_id = $2 ORDER BY user_id",
+        )
+        .bind(tenant_id)
+        .bind(team_id)
+        .fetch_all(&mut *self.tx)
+        .await
+        .map_err(db_err)?;
+        Ok(Some(row.into_team(member_user_ids)?))
+    }
+
+    async fn team_code_exists(
+        &mut self,
+        tenant_id: Uuid,
+        team_code: &str,
+    ) -> Result<bool, AppError> {
+        Ok(sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM teams WHERE tenant_id = $1 AND team_code = $2)",
+        )
+        .bind(tenant_id)
+        .bind(team_code)
+        .fetch_one(&mut *self.tx)
+        .await
+        .map_err(db_err)?)
+    }
+
+    async fn insert_team(&mut self, team: &Team) -> Result<(), AppError> {
+        let now = OffsetDateTime::now_utc();
+        sqlx::query(
+            "INSERT INTO teams (id, tenant_id, team_code, team_name, status, version, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+        )
+        .bind(team.id)
+        .bind(team.tenant_id)
+        .bind(&team.team_code)
+        .bind(&team.team_name)
+        .bind(team.status.as_code())
+        .bind(team.version)
+        .bind(now)
+        .bind(now)
+        .execute(&mut *self.tx)
+        .await
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    async fn replace_team_members(
+        &mut self,
+        tenant_id: Uuid,
+        team_id: Uuid,
+        expected_version: i64,
+        member_user_ids: &[Uuid],
+    ) -> Result<Team, AppError> {
+        for user_id in member_user_ids {
+            let active: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM tenant_users WHERE tenant_id = $1 AND user_id = $2 AND status = 'active')",
+            )
+            .bind(tenant_id)
+            .bind(user_id)
+            .fetch_one(&mut *self.tx)
+            .await
+            .map_err(db_err)?;
+            if !active {
+                return Err(AppError::Validation(format!(
+                    "用户 {user_id} 不存在或不是当前租户的活跃成员"
+                )));
+            }
+        }
+        let now = OffsetDateTime::now_utc();
+        let result = sqlx::query(
+            "UPDATE teams SET version = version + 1, updated_at = $1 WHERE tenant_id = $2 AND id = $3 AND version = $4",
+        )
+        .bind(now)
+        .bind(tenant_id)
+        .bind(team_id)
+        .bind(expected_version)
+        .execute(&mut *self.tx)
+        .await
+        .map_err(db_err)?;
+        if result.rows_affected() != 1 {
+            return Err(AppError::Conflict(format!(
+                "团队 {team_id} 已被其他操作修改"
+            )));
+        }
+        sqlx::query("DELETE FROM team_members WHERE tenant_id = $1 AND team_id = $2")
+            .bind(tenant_id)
+            .bind(team_id)
+            .execute(&mut *self.tx)
+            .await
+            .map_err(db_err)?;
+        for user_id in member_user_ids {
+            sqlx::query(
+                "INSERT INTO team_members (tenant_id, team_id, user_id, joined_at) VALUES ($1, $2, $3, $4)",
+            )
+            .bind(tenant_id)
+            .bind(team_id)
+            .bind(user_id)
+            .bind(now)
+            .execute(&mut *self.tx)
+            .await
+            .map_err(db_err)?;
+        }
+        let mut members = member_user_ids.to_vec();
+        members.sort_unstable();
+        members.dedup();
+        self.lock_team(tenant_id, team_id)
+            .await?
+            .ok_or_else(|| AppError::NotFound(format!("团队 {team_id}")))
+    }
+
     async fn list_active_admin_user_ids(&mut self, tenant_id: Uuid) -> Result<Vec<Uuid>, AppError> {
         let rows: Vec<(Uuid,)> = sqlx::query_as(
             "SELECT DISTINCT ur.user_id FROM user_roles ur \
@@ -5000,6 +5306,21 @@ impl IdentityTransaction for PostgresTransaction {
         user_id: Uuid,
     ) -> Result<AuthorizationPolicy, AppError> {
         load_authorization_policy(&mut self.tx, tenant_id, user_id).await
+    }
+
+    async fn active_team_ids(
+        &mut self,
+        tenant_id: Uuid,
+        user_id: Uuid,
+    ) -> Result<Vec<Uuid>, AppError> {
+        Ok(sqlx::query_scalar(
+            "SELECT tm.team_id FROM team_members tm JOIN teams t ON t.id = tm.team_id AND t.tenant_id = tm.tenant_id AND t.status = 'active' WHERE tm.tenant_id = $1 AND tm.user_id = $2 ORDER BY tm.team_id",
+        )
+        .bind(tenant_id)
+        .bind(user_id)
+        .fetch_all(&mut *self.tx)
+        .await
+        .map_err(db_err)?)
     }
 
     async fn authorization_for_subject(
@@ -5371,6 +5692,10 @@ impl Transaction for PostgresTransaction {
         rows: &[ImportRow],
     ) -> Result<(), AppError> {
         PostgresTransaction::replace_import_rows(self, import_job_id, rows).await
+    }
+
+    async fn insert_import_rows(&mut self, rows: &[ImportRow]) -> Result<(), AppError> {
+        PostgresTransaction::insert_import_rows(self, rows).await
     }
 
     async fn update_import_rows(
@@ -6868,6 +7193,135 @@ impl Transaction for PostgresTransaction {
         Ok(())
     }
 
+    async fn insert_warehouse_zone(&mut self, zone: &WarehouseZone) -> Result<(), AppError> {
+        zone.validate().map_err(invalid_data)?;
+        let warehouse: Option<(Uuid,)> = sqlx::query_as(
+            "SELECT id FROM warehouses WHERE tenant_id = $1 AND organization_id = $2 AND id = $3",
+        )
+        .bind(zone.tenant_id)
+        .bind(zone.organization_id)
+        .bind(zone.warehouse_id)
+        .fetch_optional(&mut *self.tx)
+        .await
+        .map_err(db_err)?;
+        if warehouse.is_none() {
+            return Err(AppError::NotFound(format!("仓库 {}", zone.warehouse_id)));
+        }
+        sqlx::query(
+            "INSERT INTO warehouse_zones (id, tenant_id, organization_id, warehouse_id, code, name, \
+             zone_type, is_active, created_at, updated_at, version) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
+        )
+        .bind(zone.id)
+        .bind(zone.tenant_id)
+        .bind(zone.organization_id)
+        .bind(zone.warehouse_id)
+        .bind(&zone.code)
+        .bind(&zone.name)
+        .bind(zone.zone_type.as_code())
+        .bind(zone.is_active)
+        .bind(timestamp_text(zone.created_at)?)
+        .bind(timestamp_text(zone.updated_at)?)
+        .bind(zone.version)
+        .execute(&mut *self.tx)
+        .await
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    async fn get_warehouse_zone(
+        &mut self,
+        tenant_id: Uuid,
+        organization_id: OrganizationId,
+        warehouse_id: Uuid,
+        zone_id: WarehouseZoneId,
+    ) -> Result<Option<WarehouseZone>, AppError> {
+        let row: Option<WarehouseZoneRow> = sqlx::query_as(&format!(
+            "{SELECT_WAREHOUSE_ZONE} WHERE tenant_id = $1 AND organization_id = $2 AND warehouse_id = $3 AND id = $4"
+        ))
+        .bind(tenant_id)
+        .bind(organization_id)
+        .bind(warehouse_id)
+        .bind(zone_id)
+        .fetch_optional(&mut *self.tx)
+        .await
+        .map_err(db_err)?;
+        row.map(WarehouseZoneRow::into_zone).transpose()
+    }
+
+    async fn find_warehouse_zone_for_update(
+        &mut self,
+        tenant_id: Uuid,
+        organization_id: OrganizationId,
+        warehouse_id: Uuid,
+        zone_id: WarehouseZoneId,
+    ) -> Result<Option<WarehouseZone>, AppError> {
+        let row: Option<WarehouseZoneRow> = sqlx::query_as(&format!(
+            "{SELECT_WAREHOUSE_ZONE} WHERE tenant_id = $1 AND organization_id = $2 AND warehouse_id = $3 AND id = $4 FOR UPDATE"
+        ))
+        .bind(tenant_id)
+        .bind(organization_id)
+        .bind(warehouse_id)
+        .bind(zone_id)
+        .fetch_optional(&mut *self.tx)
+        .await
+        .map_err(db_err)?;
+        row.map(WarehouseZoneRow::into_zone).transpose()
+    }
+
+    async fn update_warehouse_zone(
+        &mut self,
+        zone: &WarehouseZone,
+        expected_version: i64,
+    ) -> Result<(), AppError> {
+        zone.validate().map_err(invalid_data)?;
+        let result = sqlx::query(
+            "UPDATE warehouse_zones SET name = $1, zone_type = $2, is_active = $3, updated_at = $4, \
+             version = version + 1 WHERE tenant_id = $5 AND organization_id = $6 AND warehouse_id = $7 \
+             AND id = $8 AND version = $9",
+        )
+        .bind(&zone.name)
+        .bind(zone.zone_type.as_code())
+        .bind(zone.is_active)
+        .bind(timestamp_text(zone.updated_at)?)
+        .bind(zone.tenant_id)
+        .bind(zone.organization_id)
+        .bind(zone.warehouse_id)
+        .bind(zone.id)
+        .bind(expected_version)
+        .execute(&mut *self.tx)
+        .await
+        .map_err(db_err)?;
+        if result.rows_affected() == 0 {
+            return Err(AppError::Conflict(format!(
+                "区域 {} 不存在或已被其他操作修改（版本 {expected_version}）",
+                zone.id
+            )));
+        }
+        Ok(())
+    }
+
+    async fn warehouse_zone_has_reels(
+        &mut self,
+        tenant_id: Uuid,
+        organization_id: OrganizationId,
+        warehouse_id: Uuid,
+        zone_id: WarehouseZoneId,
+    ) -> Result<bool, AppError> {
+        let has_reels: Option<(bool,)> = sqlx::query_as(
+            "SELECT EXISTS(SELECT 1 FROM warehouse_locations location JOIN cable_reels reel ON reel.location_id = location.id \
+             WHERE location.tenant_id = $1 AND location.organization_id = $2 AND location.warehouse_id = $3 \
+             AND location.zone_id = $4)",
+        )
+        .bind(tenant_id)
+        .bind(organization_id)
+        .bind(warehouse_id)
+        .bind(zone_id)
+        .fetch_optional(&mut *self.tx)
+        .await
+        .map_err(db_err)?;
+        Ok(has_reels.is_some_and(|(has_reels,)| has_reels))
+    }
+
     async fn insert_warehouse_rack(&mut self, rack: &WarehouseRack) -> Result<(), AppError> {
         rack.validate().map_err(invalid_data)?;
         let warehouse: Option<(Uuid,)> = sqlx::query_as(
@@ -6882,14 +7336,28 @@ impl Transaction for PostgresTransaction {
         if warehouse.is_none() {
             return Err(AppError::NotFound(format!("仓库 {}", rack.warehouse_id)));
         }
+        let zone_id = rack.zone_id.ok_or_else(|| {
+            AppError::Validation("新货架必须分配启用区域；无区域记录仅供旧数据读取".into())
+        })?;
+        let zone = self
+            .get_warehouse_zone(
+                rack.tenant_id,
+                rack.organization_id,
+                rack.warehouse_id,
+                zone_id,
+            )
+            .await?
+            .ok_or_else(|| AppError::NotFound(format!("区域 {zone_id}")))?;
+        zone.validate_rack(rack).map_err(invalid_data)?;
         sqlx::query(
-            "INSERT INTO warehouse_racks (id, tenant_id, organization_id, warehouse_id, code, name, is_active) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7)",
+            "INSERT INTO warehouse_racks (id, tenant_id, organization_id, warehouse_id, zone_id, code, name, is_active) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
         )
         .bind(rack.id)
         .bind(rack.tenant_id)
         .bind(rack.organization_id)
         .bind(rack.warehouse_id)
+        .bind(zone_id)
         .bind(&rack.code)
         .bind(&rack.name)
         .bind(rack.is_active)
@@ -6897,6 +7365,26 @@ impl Transaction for PostgresTransaction {
         .await
         .map_err(db_err)?;
         Ok(())
+    }
+
+    async fn get_warehouse_rack(
+        &mut self,
+        tenant_id: Uuid,
+        organization_id: OrganizationId,
+        warehouse_id: Uuid,
+        rack_id: Uuid,
+    ) -> Result<Option<WarehouseRack>, AppError> {
+        let row: Option<WarehouseRackRow> = sqlx::query_as(&format!(
+            "{SELECT_WAREHOUSE_RACK} WHERE tenant_id = $1 AND organization_id = $2 AND warehouse_id = $3 AND id = $4"
+        ))
+        .bind(tenant_id)
+        .bind(organization_id)
+        .bind(warehouse_id)
+        .bind(rack_id)
+        .fetch_optional(&mut *self.tx)
+        .await
+        .map_err(db_err)?;
+        row.map(WarehouseRackRow::into_rack).transpose()
     }
 
     async fn insert_warehouse_location(
@@ -6918,6 +7406,20 @@ impl Transaction for PostgresTransaction {
             .ok_or_else(|| AppError::NotFound(format!("货架 {}", location.rack_id)))?
             .into_rack()?;
         location.validate_rack(&rack).map_err(invalid_data)?;
+        let zone_id = location.zone_id.ok_or_else(|| {
+            AppError::Validation("新库位必须分配启用区域；无区域记录仅供旧数据读取".into())
+        })?;
+        let zone = self
+            .get_warehouse_zone(
+                location.tenant_id,
+                location.organization_id,
+                location.warehouse_id,
+                zone_id,
+            )
+            .await?
+            .ok_or_else(|| AppError::NotFound(format!("区域 {zone_id}")))?;
+        zone.validate_rack(&rack).map_err(invalid_data)?;
+        location.validate_zone(&zone).map_err(invalid_data)?;
         if let Some(parent_id) = location.parent_id {
             let parent: Option<WarehouseLocationRow> = sqlx::query_as(&format!(
                 "{SELECT_WAREHOUSE_LOCATION} WHERE tenant_id = $1 AND organization_id = $2 AND warehouse_id = $3 AND id = $4"
@@ -6937,14 +7439,15 @@ impl Transaction for PostgresTransaction {
                 .map_err(invalid_data)?;
         }
         sqlx::query(
-            "INSERT INTO warehouse_locations (id, tenant_id, organization_id, warehouse_id, rack_id, parent_id, \
-             code, name, location_type, picking_sequence, is_active) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
+            "INSERT INTO warehouse_locations (id, tenant_id, organization_id, warehouse_id, rack_id, zone_id, parent_id, \
+             code, name, location_type, picking_sequence, is_active) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
         )
         .bind(location.id)
         .bind(location.tenant_id)
         .bind(location.organization_id)
         .bind(location.warehouse_id)
         .bind(location.rack_id)
+        .bind(location.zone_id)
         .bind(location.parent_id)
         .bind(&location.code)
         .bind(&location.name)
@@ -6993,6 +7496,20 @@ impl Transaction for PostgresTransaction {
                 .await?
                 .ok_or_else(|| AppError::NotFound(format!("库位 {location_id}")))?;
             location.ensure_active().map_err(invalid_data)?;
+            if let Some(zone_id) = location.zone_id {
+                let zone = self
+                    .get_warehouse_zone(
+                        movement.tenant_id,
+                        movement.organization_id,
+                        movement.warehouse_id,
+                        zone_id,
+                    )
+                    .await?
+                    .ok_or_else(|| AppError::NotFound(format!("区域 {zone_id}")))?;
+                location
+                    .ensure_zone_active(Some(&zone))
+                    .map_err(invalid_data)?;
+            }
         }
         let source: Option<(Option<Uuid>,)> = sqlx::query_as(
             "SELECT reel.location_id FROM cable_reels reel \
@@ -8423,9 +8940,38 @@ impl Transaction for PostgresTransaction {
         order: &SalesOrder,
         lines: &[SalesOrderLine],
     ) -> Result<(), AppError> {
+        if let Some(owner_user_id) = order.owner_user_id {
+            let active: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM tenant_users WHERE tenant_id = $1 AND user_id = $2 AND status = 'active')",
+            )
+            .bind(order.tenant_id)
+            .bind(owner_user_id)
+            .fetch_one(&mut *self.tx)
+            .await
+            .map_err(db_err)?;
+            if !active {
+                return Err(AppError::Validation("负责人不是当前租户的活跃成员".into()));
+            }
+        }
+        if let Some(team_id) = order.team_id {
+            let valid: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM team_members tm JOIN teams t ON t.id = tm.team_id AND t.tenant_id = tm.tenant_id AND t.status = 'active' WHERE tm.tenant_id = $1 AND tm.team_id = $2 AND tm.user_id = $3)",
+            )
+            .bind(order.tenant_id)
+            .bind(team_id)
+            .bind(order.owner_user_id)
+            .fetch_one(&mut *self.tx)
+            .await
+            .map_err(db_err)?;
+            if !valid {
+                return Err(AppError::Validation(
+                    "团队不存在、未激活或负责人不是该团队成员".into(),
+                ));
+            }
+        }
         let now = OffsetDateTime::now_utc();
         sqlx::query(
-            "INSERT INTO sales_orders (id, tenant_id, organization_id, document_no, customer_id, warehouse_id, document_date, status, approval_status, note, version, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
+            "INSERT INTO sales_orders (id, tenant_id, organization_id, document_no, customer_id, warehouse_id, owner_user_id, team_id, document_date, status, approval_status, note, version, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)",
         )
         .bind(order.id)
         .bind(order.tenant_id)
@@ -8433,6 +8979,8 @@ impl Transaction for PostgresTransaction {
         .bind(&order.document_no)
         .bind(order.customer_id)
         .bind(order.warehouse_id)
+        .bind(order.owner_user_id)
+        .bind(order.team_id)
         .bind(&order.document_date)
         .bind(order.status.as_code())
         .bind(order.approval_status.as_code())
@@ -8472,7 +9020,7 @@ impl Transaction for PostgresTransaction {
     ) -> Result<Option<(SalesOrder, Vec<SalesOrderLine>)>, AppError> {
         // 所有销售交付先锁订单头，再读取行；并发交付不会基于旧的 delivered_qty 校验。
         let order_row: Option<SalesOrderRow> = sqlx::query_as(
-            "SELECT id, tenant_id, organization_id, document_no, customer_id, warehouse_id, document_date, status, approval_status, note, version FROM sales_orders WHERE tenant_id = $1 AND id = $2 FOR UPDATE",
+            "SELECT id, tenant_id, organization_id, document_no, customer_id, warehouse_id, owner_user_id, team_id, document_date, status, approval_status, note, version FROM sales_orders WHERE tenant_id = $1 AND id = $2 FOR UPDATE",
         )
         .bind(tenant_id)
         .bind(order_id)
@@ -8546,7 +9094,7 @@ impl Transaction for PostgresTransaction {
     ) -> Result<Option<(SalesQuote, Vec<SalesQuoteLine>)>, AppError> {
         // 先锁报价头，再读订单来源；同一报价的并发转换会在此串行化。
         let quote_row: Option<SalesQuoteRow> = sqlx::query_as(
-            "SELECT id, tenant_id, organization_id, document_no, customer_id, warehouse_id, document_date, valid_until, status, note, version FROM sales_quotes WHERE tenant_id = $1 AND id = $2 FOR UPDATE",
+            "SELECT id, tenant_id, organization_id, document_no, customer_id, warehouse_id, owner_user_id, team_id, document_date, valid_until, status, note, version FROM sales_quotes WHERE tenant_id = $1 AND id = $2 FOR UPDATE",
         )
         .bind(tenant_id)
         .bind(quote_id)
@@ -8602,9 +9150,38 @@ impl Transaction for PostgresTransaction {
                 quote.customer_id
             )));
         }
+        if let Some(owner_user_id) = quote.owner_user_id {
+            let active: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM tenant_users WHERE tenant_id = $1 AND user_id = $2 AND status = 'active')",
+            )
+            .bind(quote.tenant_id)
+            .bind(owner_user_id)
+            .fetch_one(&mut *self.tx)
+            .await
+            .map_err(db_err)?;
+            if !active {
+                return Err(AppError::Validation("负责人不是当前租户的活跃成员".into()));
+            }
+        }
+        if let Some(team_id) = quote.team_id {
+            let valid: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM team_members tm JOIN teams t ON t.id = tm.team_id AND t.tenant_id = tm.tenant_id AND t.status = 'active' WHERE tm.tenant_id = $1 AND tm.team_id = $2 AND tm.user_id = $3)",
+            )
+            .bind(quote.tenant_id)
+            .bind(team_id)
+            .bind(quote.owner_user_id)
+            .fetch_one(&mut *self.tx)
+            .await
+            .map_err(db_err)?;
+            if !valid {
+                return Err(AppError::Validation(
+                    "团队不存在、未激活或负责人不是该团队成员".into(),
+                ));
+            }
+        }
         let now = OffsetDateTime::now_utc();
         sqlx::query(
-            "INSERT INTO sales_quotes (id, tenant_id, organization_id, document_no, customer_id, warehouse_id, document_date, valid_until, status, note, version, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
+            "INSERT INTO sales_quotes (id, tenant_id, organization_id, document_no, customer_id, warehouse_id, owner_user_id, team_id, document_date, valid_until, status, note, version, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)",
         )
         .bind(quote.id)
         .bind(quote.tenant_id)
@@ -8612,6 +9189,8 @@ impl Transaction for PostgresTransaction {
         .bind(&quote.document_no)
         .bind(quote.customer_id)
         .bind(quote.warehouse_id)
+        .bind(quote.owner_user_id)
+        .bind(quote.team_id)
         .bind(&quote.document_date)
         .bind(&quote.valid_until)
         .bind(quote.status.as_code())
@@ -8716,7 +9295,9 @@ impl Transaction for PostgresTransaction {
         expected_version: i64,
     ) -> Result<(), AppError> {
         let result = sqlx::query(
-            "UPDATE finance_documents SET settled_amount = $1, status = $2, version = version + 1 WHERE tenant_id = $3 AND organization_id = $4 AND id = $5 AND version = $6 AND $1 <= amount",
+            "UPDATE finance_documents SET settled_amount = $1, status = $2, \
+             version = version + 1 WHERE tenant_id = $3 AND organization_id = $4 AND id = $5 \
+             AND version = $6 AND $1 <= amount",
         )
         .bind(document.settled_amount.value())
         .bind(document.status.as_code())
@@ -8731,6 +9312,41 @@ impl Transaction for PostgresTransaction {
             return Err(AppError::Conflict(format!(
                 "财务单据 {} 已被其他操作修改（版本 {}）",
                 document.document_no, expected_version
+            )));
+        }
+        Ok(())
+    }
+
+    async fn mark_finance_document_void(
+        &mut self,
+        tenant_id: Uuid,
+        organization_id: Uuid,
+        document_id: Uuid,
+        expected_version: i64,
+        voided_at: OffsetDateTime,
+    ) -> Result<(), AppError> {
+        let result = sqlx::query(
+            "UPDATE finance_documents SET status = 'void', voided_at = $1, version = version + 1 \
+             WHERE tenant_id = $2 AND organization_id = $3 AND id = $4 AND version = $5 \
+             AND status = 'open' AND settled_amount = 0 AND amount > 0 \
+             AND NOT EXISTS ( \
+               SELECT 1 FROM finance_payment_allocations a \
+               WHERE a.tenant_id = finance_documents.tenant_id \
+                 AND a.organization_id = finance_documents.organization_id \
+                 AND a.finance_document_id = finance_documents.id \
+             )",
+        )
+        .bind(voided_at)
+        .bind(tenant_id)
+        .bind(organization_id)
+        .bind(document_id)
+        .bind(expected_version)
+        .execute(&mut *self.tx)
+        .await
+        .map_err(db_err)?;
+        if result.rows_affected() != 1 {
+            return Err(AppError::Conflict(format!(
+                "财务单据 {document_id} 已作废、已核销/已分配、属于贷项或已被其他操作修改（版本 {expected_version}）"
             )));
         }
         Ok(())

@@ -9,6 +9,8 @@ use std::collections::BTreeMap;
 use time::{Date, OffsetDateTime};
 use uuid::Uuid;
 
+time::serde::format_description!(date_format, Date, "[year]-[month]-[day]");
+
 /// 收付款状态。已过账的金额和分配不可修改；冲销新增反向流水并更新原流水状态。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -174,6 +176,7 @@ pub struct FinanceAgingItem {
 /// 账龄表及按区间汇总的未结金额。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FinanceAgingReport {
+    #[serde(with = "date_format")]
     pub as_of: Date,
     pub items: Vec<FinanceAgingItem>,
     pub buckets: BTreeMap<AgingBucket, Money>,

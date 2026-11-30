@@ -82,6 +82,16 @@ pub struct BackgroundJob {
     pub finished_at: Option<OffsetDateTime>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct BackgroundJobHealth {
+    pub id: DocumentId,
+    pub kind: String,
+    pub error_code: Option<String>,
+    pub attempts: i64,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub finished_at: Option<OffsetDateTime>,
+}
+
 #[derive(Debug, Clone)]
 pub struct BackgroundJobLease {
     pub job: BackgroundJob,

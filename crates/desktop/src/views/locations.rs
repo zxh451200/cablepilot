@@ -5,7 +5,8 @@
 use crate::app::CablePilotApp;
 use crate::backend::{
     CreateReelLocationMoveInput, CreateWarehouseLocationInput, CreateWarehouseRackInput,
-    PendingWrite, PostReelLocationMoveInput,
+    CreateWarehouseZoneInput, PendingWrite, PostReelLocationMoveInput, SetWarehouseZoneStatusInput,
+    UpdateWarehouseZoneInput,
 };
 use crate::theme::{self, color};
 use crate::workbench::{
@@ -14,7 +15,8 @@ use crate::workbench::{
 use cablepilot_core::domain::identity::permission;
 use cablepilot_core::domain::ids::ReelId;
 use cablepilot_core::domain::location::{
-    ReelLocationMove, ReelLocationMoveStatus, WarehouseLocation, WarehouseRack,
+    ReelLocationMove, ReelLocationMoveStatus, WarehouseLocation, WarehouseRack, WarehouseZone,
+    WarehouseZoneId, WarehouseZoneType,
 };
 use cablepilot_core::domain::reel::{CableReel, QualityStatus, ReelStatus};
 use cablepilot_core::services::location::ReelLocationMoveResult;
@@ -28,11 +30,15 @@ use uuid::Uuid;
 #[derive(Default)]
 pub struct LocationsForm {
     pub warehouse_id: Option<Uuid>,
+    pub selected_zone: Option<WarehouseZoneId>,
     pub selected_rack: Option<Uuid>,
     pub selected_parent: Option<Uuid>,
     pub selected_reel: Option<ReelId>,
     pub selected_to_location: Option<Uuid>,
     pub selected_move: Option<Uuid>,
+    zone_code: Option<Entity<InputState>>,
+    zone_name: Option<Entity<InputState>>,
+    new_zone_type: Option<WarehouseZoneType>,
     rack_code: Option<Entity<InputState>>,
     rack_name: Option<Entity<InputState>>,
     location_code: Option<Entity<InputState>>,
@@ -41,6 +47,9 @@ pub struct LocationsForm {
     picking_sequence: Option<Entity<InputState>>,
     document_no: Option<Entity<InputState>>,
     reason: Option<Entity<InputState>>,
+    pending_zone: PendingWrite<CreateWarehouseZoneInput>,
+    pending_zone_update: PendingWrite<UpdateWarehouseZoneInput>,
+    pending_zone_status: PendingWrite<SetWarehouseZoneStatusInput>,
     pending_rack: PendingWrite<CreateWarehouseRackInput>,
     pending_location: PendingWrite<CreateWarehouseLocationInput>,
     pending_move: PendingWrite<CreateReelLocationMoveInput>,
@@ -50,6 +59,14 @@ pub struct LocationsForm {
 
 impl LocationsForm {
     pub fn ensure(&mut self, window: &mut Window, cx: &mut Context<CablePilotApp>) {
+        if self.zone_code.is_none() {
+            self.zone_code =
+                Some(cx.new(|cx| InputState::new(window, cx).placeholder("区域编码，如 Z-01")));
+        }
+        if self.zone_name.is_none() {
+            self.zone_name =
+                Some(cx.new(|cx| InputState::new(window, cx).placeholder("区域名称，如 暂存区")));
+        }
         if self.rack_code.is_none() {
             self.rack_code =
                 Some(cx.new(|cx| InputState::new(window, cx).placeholder("货架编码，如 A")));
@@ -145,6 +162,42 @@ fn can_adjust(wb: &Workbench) -> bool {
     wb.access.can(permission::INVENTORY_ADJUST)
 }
 
+fn zone_type_label(zone_type: WarehouseZoneType) -> &'static str {
+    match zone_type {
+        WarehouseZoneType::Normal => "正常区",
+        WarehouseZoneType::Staging => "暂存区",
+        WarehouseZoneType::Quarantine => "待检区",
+        WarehouseZoneType::Returns => "退货区",
+        WarehouseZoneType::InTransit => "在途区",
+    }
+}
+
+fn location_is_selectable(
+    wb: &Workbench,
+    location: &WarehouseLocation,
+    warehouse_id: Uuid,
+) -> bool {
+    if !location.is_active || location.warehouse_id != warehouse_id {
+        return false;
+    }
+    let Some(rack) = wb
+        .warehouse_racks
+        .iter()
+        .find(|rack| rack.id == location.rack_id)
+    else {
+        return false;
+    };
+    if !rack.is_active || rack.zone_id != location.zone_id {
+        return false;
+    }
+    match location.zone_id {
+        Some(zone_id) => wb.warehouse_zones.iter().any(|tree| {
+            tree.zone.id == zone_id && tree.zone.warehouse_id == warehouse_id && tree.zone.is_active
+        }),
+        None => true,
+    }
+}
+
 fn selected_reel<'a>(wb: &'a Workbench, reels: &'a [CableReel]) -> Option<&'a CableReel> {
     wb.locations_form
         .selected_reel
@@ -186,13 +239,15 @@ fn build_move_input(
     if from == to {
         return Err("来源库位与目的库位不能相同".into());
     }
-    let valid_to = wb.warehouse_locations.iter().any(|location| {
-        location.id == to
-            && location.warehouse_id == warehouse_id
-            && location.is_active
-            && location.id != from
-    });
-    if !valid_to {
+    let Some(valid_to) = wb
+        .warehouse_locations
+        .iter()
+        .find(|location| location.id == to)
+        .cloned()
+    else {
+        return Err("目的库位不在当前仓库、已停用或与来源相同".into());
+    };
+    if !location_is_selectable(wb, &valid_to, warehouse_id) {
         return Err("目的库位不在当前仓库、已停用或与来源相同".into());
     }
     let document_no = text_of(&wb.locations_form.document_no, cx);
@@ -224,6 +279,21 @@ pub fn render(
         wb.locations_form.warehouse_id = Some(wb.warehouse.id);
     }
     let warehouse_id = wb.locations_form.warehouse_id.unwrap();
+    let zones = wb
+        .warehouse_zones
+        .iter()
+        .filter(|tree| tree.zone.warehouse_id == warehouse_id)
+        .map(|tree| tree.zone.clone())
+        .collect::<Vec<_>>();
+    if wb
+        .locations_form
+        .selected_zone
+        .is_some_and(|id| !zones.iter().any(|zone| zone.id == id))
+    {
+        wb.locations_form.selected_zone = None;
+        wb.locations_form.selected_rack = None;
+        wb.locations_form.selected_parent = None;
+    }
     let racks = wb
         .warehouse_racks
         .iter()
@@ -288,7 +358,7 @@ pub fn render(
                 .child(
                     div()
                         .flex_1()
-                        .child(section_title("货架 / 库位 / 同仓移库")),
+                        .child(section_title("仓库区域 / 货架 / 库位 / 同仓移库")),
                 )
                 .child(
                     Button::new("locations-refresh")
@@ -333,6 +403,7 @@ pub fn render(
                             };
                             if wb.locations_form.warehouse_id != Some(id) {
                                 wb.locations_form.warehouse_id = Some(id);
+                                wb.locations_form.selected_zone = None;
                                 wb.locations_form.selected_rack = None;
                                 wb.locations_form.selected_parent = None;
                                 wb.locations_form.selected_reel = None;
@@ -347,6 +418,7 @@ pub fn render(
                     )
                 })),
         )
+        .child(render_zones(wb, &zones, window, cx))
         .child(
             div()
                 .flex()
@@ -374,6 +446,273 @@ fn panel(title: &'static str) -> Div {
         .child(section_title(title))
 }
 
+fn render_zones(
+    wb: &mut Workbench,
+    zones: &[WarehouseZone],
+    window: &mut Window,
+    cx: &mut Context<CablePilotApp>,
+) -> AnyElement {
+    let warehouse_id = wb.locations_form.warehouse_id.unwrap();
+    let selected_zone_id = wb.locations_form.selected_zone;
+    let selected_zone = selected_zone_id.and_then(|id| zones.iter().find(|zone| zone.id == id));
+    let zone_code = wb.locations_form.zone_code.clone().unwrap();
+    let zone_name = wb.locations_form.zone_name.clone().unwrap();
+    let new_zone_type = wb
+        .locations_form
+        .new_zone_type
+        .unwrap_or(WarehouseZoneType::Normal);
+    panel("仓库区域")
+        .child(
+            div()
+                .text_color(color(theme::TEXT_SECONDARY))
+                .child("选择区域后新增货架；区域编码创建后不可修改，状态变更使用当前版本。"),
+        )
+        .children(zones.iter().map(|zone| {
+            let id = zone.id;
+            let rack_count = wb
+                .warehouse_racks
+                .iter()
+                .filter(|rack| rack.zone_id == Some(id))
+                .count();
+            picker_row(
+                format!("locations-zone-{id}"),
+                zone.code.clone(),
+                format!(
+                    "{} · {} · {} 个货架 · v{}",
+                    zone.name,
+                    zone_type_label(zone.zone_type),
+                    rack_count,
+                    zone.version
+                ),
+                selected_zone_id == Some(id),
+                cx,
+                move |app, cx| {
+                    let Some(wb) = app.workbench.as_mut() else {
+                        return;
+                    };
+                    wb.locations_form.selected_zone = Some(id);
+                    wb.locations_form.selected_rack = None;
+                    wb.locations_form.selected_parent = None;
+                    wb.locations_form.pending_zone_update.clear();
+                    wb.locations_form.pending_zone_status.clear();
+                    cx.notify();
+                },
+            )
+        }))
+        .child(if zones.is_empty() {
+            div()
+                .child("当前仓库还没有区域，请先新增。")
+                .into_any_element()
+        } else {
+            div().into_any_element()
+        })
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .gap_2()
+                .child(field("区域编码*", &zone_code, 130.))
+                .child(field("区域名称*", &zone_name, 170.)),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .w(px(110.))
+                        .text_right()
+                        .text_color(color(theme::TEXT_SECONDARY))
+                        .child("区域类型"),
+                )
+                .children(
+                    [
+                        WarehouseZoneType::Normal,
+                        WarehouseZoneType::Staging,
+                        WarehouseZoneType::Quarantine,
+                        WarehouseZoneType::Returns,
+                        WarehouseZoneType::InTransit,
+                    ]
+                    .into_iter()
+                    .map(|zone_type| {
+                        picker_row(
+                            format!("locations-zone-type-{:?}", zone_type),
+                            zone_type_label(zone_type).to_string(),
+                            String::new(),
+                            new_zone_type == zone_type,
+                            cx,
+                            move |app, cx| {
+                                let Some(wb) = app.workbench.as_mut() else {
+                                    return;
+                                };
+                                wb.locations_form.new_zone_type = Some(zone_type);
+                                cx.notify();
+                            },
+                        )
+                    }),
+                ),
+        )
+        .child(
+            Button::new("locations-create-zone")
+                .label("新增区域")
+                .compact()
+                .disabled(!can_adjust(wb))
+                .on_click(cx.listener(move |app, _, window, cx| {
+                    let Some(wb) = app.workbench.as_mut() else {
+                        return;
+                    };
+                    if !can_adjust(wb) {
+                        wb.set_error("当前账号无权管理仓库区域");
+                        return;
+                    }
+                    let mut input = CreateWarehouseZoneInput {
+                        warehouse_id,
+                        code: text_of(&wb.locations_form.zone_code, cx).trim().into(),
+                        name: text_of(&wb.locations_form.zone_name, cx).trim().into(),
+                        zone_type: wb
+                            .locations_form
+                            .new_zone_type
+                            .unwrap_or(WarehouseZoneType::Normal),
+                        idempotency_key: String::new(),
+                    };
+                    if input.code.is_empty() || input.name.is_empty() {
+                        wb.set_error("区域编码和名称不能为空");
+                        return;
+                    }
+                    input = wb.locations_form.pending_zone.prepare(input);
+                    let backend = wb.backend.clone();
+                    let result = wb
+                        .runtime
+                        .block_on(async move { backend.create_warehouse_zone(input).await });
+                    if let Ok(zone) = &result {
+                        wb.locations_form.selected_zone = Some(zone.id);
+                        wb.locations_form.selected_rack = None;
+                        wb.locations_form.selected_parent = None;
+                        wb.locations_form.pending_zone.clear();
+                        clear(&mut wb.locations_form.zone_code, window, cx);
+                        clear(&mut wb.locations_form.zone_name, window, cx);
+                    }
+                    finish_action(wb, "新增区域", result.map(|_| ()), true);
+                    cx.notify();
+                })),
+        )
+        .child(selected_zone.map_or_else(
+            || {
+                div()
+                    .text_color(color(theme::TEXT_SECONDARY))
+                    .child("选择区域后可修改名称、类型或停用。")
+                    .into_any_element()
+            },
+            |zone| {
+                let zone_id = zone.id;
+                let version = zone.version;
+                let active = zone.is_active;
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(format!(
+                        "当前区域 {} · v{} · {}",
+                        zone.code,
+                        version,
+                        if active { "启用" } else { "停用" }
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .gap_2()
+                            .child(
+                                Button::new("locations-update-zone")
+                                    .label("保存区域名称/类型")
+                                    .compact()
+                                    .disabled(!can_adjust(wb))
+                                    .on_click(cx.listener(move |app, _, _, cx| {
+                                        let Some(wb) = app.workbench.as_mut() else {
+                                            return;
+                                        };
+                                        if !can_adjust(wb) {
+                                            wb.set_error("当前账号无权管理仓库区域");
+                                            return;
+                                        }
+                                        let name = text_of(&wb.locations_form.zone_name, cx);
+                                        if name.trim().is_empty() {
+                                            wb.set_error("区域名称不能为空");
+                                            return;
+                                        }
+                                        let mut input = UpdateWarehouseZoneInput {
+                                            warehouse_id,
+                                            zone_id,
+                                            name: name.trim().into(),
+                                            zone_type: wb
+                                                .locations_form
+                                                .new_zone_type
+                                                .unwrap_or(WarehouseZoneType::Normal),
+                                            expected_version: version,
+                                            idempotency_key: String::new(),
+                                        };
+                                        input =
+                                            wb.locations_form.pending_zone_update.prepare(input);
+                                        let backend = wb.backend.clone();
+                                        let result = wb.runtime.block_on(async move {
+                                            backend.update_warehouse_zone(input).await
+                                        });
+                                        if result.is_ok() {
+                                            wb.locations_form.pending_zone_update.clear();
+                                        }
+                                        finish_action(wb, "保存区域", result.map(|_| ()), true);
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("locations-toggle-zone")
+                                    .label(if active {
+                                        "停用区域"
+                                    } else {
+                                        "启用区域"
+                                    })
+                                    .compact()
+                                    .disabled(!can_adjust(wb))
+                                    .on_click(cx.listener(move |app, _, _, cx| {
+                                        let Some(wb) = app.workbench.as_mut() else {
+                                            return;
+                                        };
+                                        if !can_adjust(wb) {
+                                            wb.set_error("当前账号无权管理仓库区域");
+                                            return;
+                                        }
+                                        let mut input = SetWarehouseZoneStatusInput {
+                                            warehouse_id,
+                                            zone_id,
+                                            is_active: !active,
+                                            expected_version: version,
+                                            idempotency_key: String::new(),
+                                        };
+                                        input =
+                                            wb.locations_form.pending_zone_status.prepare(input);
+                                        let backend = wb.backend.clone();
+                                        let result = wb.runtime.block_on(async move {
+                                            backend.set_warehouse_zone_status(input).await
+                                        });
+                                        if result.is_ok() {
+                                            wb.locations_form.pending_zone_status.clear();
+                                        }
+                                        finish_action(wb, "变更区域状态", result.map(|_| ()), true);
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .into_any_element()
+            },
+        ))
+        .into_any_element()
+}
+
 fn render_racks(
     wb: &mut Workbench,
     racks: &[WarehouseRack],
@@ -382,6 +721,12 @@ fn render_racks(
     cx: &mut Context<CablePilotApp>,
 ) -> AnyElement {
     let warehouse_id = wb.locations_form.warehouse_id.unwrap();
+    let selected_zone = wb.locations_form.selected_zone;
+    let visible_racks = racks
+        .iter()
+        .filter(|rack| selected_zone.is_none_or(|zone_id| rack.zone_id == Some(zone_id)))
+        .cloned()
+        .collect::<Vec<_>>();
     let selected_rack = wb.locations_form.selected_rack;
     let selected_parent = wb.locations_form.selected_parent;
     let rack_code = wb.locations_form.rack_code.clone().unwrap();
@@ -403,7 +748,7 @@ fn render_racks(
                 .text_color(color(theme::TEXT_SECONDARY))
                 .child("选择货架后新建库位；父级留空为顶层库位。"),
         )
-        .children(racks.iter().map(|rack| {
+        .children(visible_racks.iter().map(|rack| {
             let id = rack.id;
             picker_row(
                 format!("locations-rack-{id}"),
@@ -429,8 +774,8 @@ fn render_racks(
                 },
             )
         }))
-        .child(if racks.is_empty() {
-            div().child("当前仓库还没有货架。").into_any_element()
+        .child(if visible_racks.is_empty() {
+            div().child("当前区域还没有货架。").into_any_element()
         } else {
             div().into_any_element()
         })
@@ -446,7 +791,7 @@ fn render_racks(
                     Button::new("locations-create-rack")
                         .label("新增货架")
                         .compact()
-                        .disabled(!can_adjust(wb))
+                        .disabled(!can_adjust(wb) || selected_zone.is_none())
                         .on_click(cx.listener(move |app, _, window, cx| {
                             let Some(wb) = app.workbench.as_mut() else {
                                 return;
@@ -638,8 +983,7 @@ fn render_reels_and_move(
     let destinations = locations
         .iter()
         .filter(|location| {
-            location.is_active
-                && location.warehouse_id == warehouse_id
+            location_is_selectable(wb, location, warehouse_id)
                 && Some(location.id) != Some(current_location)
         })
         .cloned()

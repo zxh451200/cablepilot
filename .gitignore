@@ -2,6 +2,7 @@
 /target-*/
 /dist/
 /cache/
+/artifacts/
 
 .env
 .env.*

@@ -1,7 +1,7 @@
 //! 通用业务附件面板：传统紧凑列表，所有文件读取、网络请求和写盘都在后台执行。
 
 use crate::app::CablePilotApp;
-use crate::backend::{PendingWrite, UploadAttachmentInput};
+use crate::backend::{PendingWrite, UploadAttachmentInput, WorkspaceAccess};
 use crate::theme::{self, color};
 use crate::workbench::{section_title, Workbench};
 use cablepilot_core::domain::attachment::{Attachment, AttachmentSourceType, AttachmentVisibility};
@@ -35,6 +35,18 @@ pub struct AttachmentPanel {
 impl AttachmentPanel {
     pub fn is_blocking(&self) -> bool {
         self.busy || self.pending_upload.has_request()
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.source_type = None;
+        self.source_id = None;
+        self.items.clear();
+        self.loading = false;
+        self.busy = false;
+        self.pending_upload.clear();
+        self.verifications.clear();
+        self.message = None;
     }
 
     fn reset_for(&mut self, source_type: AttachmentSourceType, source_id: Uuid) {
@@ -139,18 +151,60 @@ impl AttachmentPanel {
     }
 }
 
+/// 切换或收起通用附件面板。存在进行中的请求时不允许丢弃当前来源。
+pub(crate) fn select_attachment_source(
+    panel: &mut AttachmentPanel,
+    selected: &mut Option<Uuid>,
+    source_id: Uuid,
+) -> bool {
+    if panel.is_blocking() {
+        return false;
+    }
+    let next = if *selected == Some(source_id) {
+        None
+    } else {
+        Some(source_id)
+    };
+    panel.clear();
+    *selected = next;
+    true
+}
+
+fn attachment_access(access: &WorkspaceAccess, source_type: AttachmentSourceType) -> (bool, bool) {
+    (
+        access.can(source_type.read_permission()),
+        access.can(source_type.write_permission()),
+    )
+}
+
 pub fn render(
     wb: &mut Workbench,
     source_type: AttachmentSourceType,
     source_id: Uuid,
     cx: &mut Context<CablePilotApp>,
 ) -> AnyElement {
-    let needs_initial_load = {
-        let panel = wb.attachment_panel_mut(source_type);
-        panel.source_type != Some(source_type) || panel.source_id != Some(source_id)
+    let (can_read, can_upload) = attachment_access(&wb.access, source_type);
+    if !can_read {
+        return div()
+            .mt_2()
+            .p_2()
+            .text_xs()
+            .text_color(color(theme::TEXT_SECONDARY))
+            .child("当前账号没有查看此类业务附件的权限。")
+            .into_any_element();
+    }
+    let Some(panel) = wb.attachment_panel_mut(source_type) else {
+        return div()
+            .mt_2()
+            .p_2()
+            .text_xs()
+            .text_color(color(theme::TEXT_SECONDARY))
+            .child("销售交付附件请在物流签收页的“异常凭证”中管理。")
+            .into_any_element();
     };
+    let needs_initial_load =
+        panel.source_type != Some(source_type) || panel.source_id != Some(source_id);
     let (generation, items, busy, loading, pending, message, verifications) = {
-        let panel = wb.attachment_panel_mut(source_type);
         if needs_initial_load {
             panel.reset_for(source_type, source_id);
         }
@@ -183,6 +237,7 @@ pub fn render(
             source_id,
             items.len(),
             busy,
+            pending.is_some(),
             generation,
             cx,
         ))
@@ -191,6 +246,7 @@ pub fn render(
             source_id,
             busy,
             pending.is_some(),
+            can_upload,
             generation,
             cx,
         ));
@@ -240,6 +296,7 @@ fn render_header(
     source_id: Uuid,
     count: usize,
     busy: bool,
+    has_pending: bool,
     generation: u64,
     cx: &mut Context<CablePilotApp>,
 ) -> Div {
@@ -263,11 +320,16 @@ fn render_header(
             .label("刷新附件")
             .compact()
             .ghost()
-            .disabled(busy)
+            .disabled(busy || has_pending)
             .on_click(cx.listener(move |app, _, _, cx| {
                 let wb = app.workbench.as_mut().unwrap();
-                let panel = wb.attachment_panel_mut(source_type);
-                if panel.busy || !panel.is_current(source_type, source_id, generation) {
+                let Some(panel) = wb.attachment_panel_mut(source_type) else {
+                    return;
+                };
+                if panel.busy
+                    || panel.pending_upload.has_request()
+                    || !panel.is_current(source_type, source_id, generation)
+                {
                     return;
                 }
                 start_load(wb, source_type, source_id, generation, cx);
@@ -281,6 +343,7 @@ fn render_actions(
     source_id: Uuid,
     busy: bool,
     has_pending: bool,
+    can_upload: bool,
     generation: u64,
     cx: &mut Context<CablePilotApp>,
 ) -> Div {
@@ -294,7 +357,9 @@ fn render_actions(
                 "attachment-upload-{}-{source_id}",
                 source_type.as_code()
             ))
-            .label(if busy {
+            .label(if !can_upload {
+                "仅可查看附件"
+            } else if busy {
                 "正在处理附件"
             } else if has_pending {
                 "重试原上传请求"
@@ -303,10 +368,19 @@ fn render_actions(
             })
             .compact()
             .primary()
-            .disabled(busy)
+            .disabled(busy || !can_upload)
             .on_click(cx.listener(move |app, _, _, cx| {
+                if !app
+                    .workbench
+                    .as_ref()
+                    .is_some_and(|wb| wb.access.can(source_type.write_permission()))
+                {
+                    return;
+                }
                 let wb = app.workbench.as_mut().unwrap();
-                let panel = wb.attachment_panel_mut(source_type);
+                let Some(panel) = wb.attachment_panel_mut(source_type) else {
+                    return;
+                };
                 if panel.busy || !panel.is_current(source_type, source_id, generation) {
                     return;
                 }
@@ -370,7 +444,9 @@ fn render_attachment_row(
                 .disabled(busy)
                 .on_click(cx.listener(move |app, _, _, cx| {
                     let wb = app.workbench.as_mut().unwrap();
-                    let panel = wb.attachment_panel_mut(source_type);
+                    let Some(panel) = wb.attachment_panel_mut(source_type) else {
+                        return;
+                    };
                     if panel.busy || !panel.is_current(source_type, source_id, generation) {
                         return;
                     }
@@ -392,7 +468,9 @@ fn render_attachment_row(
                 .disabled(busy)
                 .on_click(cx.listener(move |app, _, _, cx| {
                     let wb = app.workbench.as_mut().unwrap();
-                    let panel = wb.attachment_panel_mut(source_type);
+                    let Some(panel) = wb.attachment_panel_mut(source_type) else {
+                        return;
+                    };
                     if panel.busy || !panel.is_current(source_type, source_id, generation) {
                         return;
                     }
@@ -449,7 +527,9 @@ fn start_load(
     generation: u64,
     cx: &mut Context<CablePilotApp>,
 ) {
-    let panel = wb.attachment_panel_mut(source_type);
+    let Some(panel) = wb.attachment_panel_mut(source_type) else {
+        return;
+    };
     panel.loading = true;
     panel.busy = true;
     panel.message = None;
@@ -465,12 +545,9 @@ fn start_load(
             .unwrap_or_else(|error| Err(AppError::Storage(format!("附件任务异常：{error}"))));
         let _ = view.update(cx, |app, cx| {
             if let Some(wb) = app.workbench.as_mut() {
-                wb.attachment_panel_mut(source_type).finish_load(
-                    source_type,
-                    source_id,
-                    generation,
-                    result,
-                );
+                if let Some(panel) = wb.attachment_panel_mut(source_type) {
+                    panel.finish_load(source_type, source_id, generation, result);
+                }
             }
             cx.notify();
             true
@@ -487,8 +564,11 @@ fn choose_and_upload(
     cx: &mut Context<CablePilotApp>,
 ) {
     let wb = app.workbench.as_mut().unwrap();
-    wb.attachment_panel_mut(source_type).busy = true;
-    wb.attachment_panel_mut(source_type).message = None;
+    let Some(panel) = wb.attachment_panel_mut(source_type) else {
+        return;
+    };
+    panel.busy = true;
+    panel.message = None;
     let backend = wb.backend.clone();
     let runtime = wb.runtime.clone();
     cx.notify();
@@ -505,7 +585,9 @@ fn choose_and_upload(
         let Some(picked) = picked else {
             let _ = view.update(cx, |app, cx| {
                 if let Some(wb) = app.workbench.as_mut() {
-                    let panel = wb.attachment_panel_mut(source_type);
+                    let Some(panel) = wb.attachment_panel_mut(source_type) else {
+                        return true;
+                    };
                     if panel.is_current(source_type, source_id, generation) {
                         panel.busy = false;
                     }
@@ -521,13 +603,15 @@ fn choose_and_upload(
             None => {
                 let _ = view.update(cx, |app, cx| {
                     if let Some(wb) = app.workbench.as_mut() {
-                        wb.attachment_panel_mut(source_type).finish_busy_error(
-                            source_type,
-                            source_id,
-                            generation,
-                            "读取附件",
-                            AppError::Validation("文件名不是有效 UTF-8".into()),
-                        );
+                        if let Some(panel) = wb.attachment_panel_mut(source_type) {
+                            panel.finish_busy_error(
+                                source_type,
+                                source_id,
+                                generation,
+                                "读取附件",
+                                AppError::Validation("文件名不是有效 UTF-8".into()),
+                            );
+                        }
                     }
                     cx.notify();
                     true
@@ -548,13 +632,15 @@ fn choose_and_upload(
             Err(error) => {
                 let _ = view.update(cx, |app, cx| {
                     if let Some(wb) = app.workbench.as_mut() {
-                        wb.attachment_panel_mut(source_type).finish_busy_error(
-                            source_type,
-                            source_id,
-                            generation,
-                            "读取附件",
-                            error,
-                        );
+                        if let Some(panel) = wb.attachment_panel_mut(source_type) {
+                            panel.finish_busy_error(
+                                source_type,
+                                source_id,
+                                generation,
+                                "读取附件",
+                                error,
+                            );
+                        }
                     }
                     cx.notify();
                     true
@@ -579,13 +665,15 @@ fn choose_and_upload(
                 });
                 let _ = view.update(cx, |app, cx| {
                     if let Some(wb) = app.workbench.as_mut() {
-                        wb.attachment_panel_mut(source_type).finish_busy_error(
-                            source_type,
-                            source_id,
-                            generation,
-                            "附件校验",
-                            AppError::Domain(error),
-                        );
+                        if let Some(panel) = wb.attachment_panel_mut(source_type) {
+                            panel.finish_busy_error(
+                                source_type,
+                                source_id,
+                                generation,
+                                "附件校验",
+                                AppError::Domain(error),
+                            );
+                        }
                     }
                     cx.notify();
                     true
@@ -604,7 +692,9 @@ fn choose_and_upload(
         };
         let prepared = view.update(cx, |app, cx| {
             let wb = app.workbench.as_mut().unwrap();
-            let panel = wb.attachment_panel_mut(source_type);
+            let Some(panel) = wb.attachment_panel_mut(source_type) else {
+                return Ok(None);
+            };
             let prepared = if panel.is_current(source_type, source_id, generation) {
                 Some(panel.pending_upload.prepare(request))
             } else {
@@ -624,12 +714,9 @@ fn choose_and_upload(
             .unwrap_or_else(|error| Err(AppError::Storage(format!("附件上传任务异常：{error}"))));
         let _ = view.update(cx, |app, cx| {
             if let Some(wb) = app.workbench.as_mut() {
-                wb.attachment_panel_mut(source_type).finish_upload(
-                    source_type,
-                    source_id,
-                    generation,
-                    result,
-                );
+                if let Some(panel) = wb.attachment_panel_mut(source_type) {
+                    panel.finish_upload(source_type, source_id, generation, result);
+                }
             }
             cx.notify();
             true
@@ -647,8 +734,11 @@ fn start_upload(
     cx: &mut Context<CablePilotApp>,
 ) {
     let wb = app.workbench.as_mut().unwrap();
-    wb.attachment_panel_mut(source_type).busy = true;
-    wb.attachment_panel_mut(source_type).message = None;
+    let Some(panel) = wb.attachment_panel_mut(source_type) else {
+        return;
+    };
+    panel.busy = true;
+    panel.message = None;
     let backend = wb.backend.clone();
     let runtime = wb.runtime.clone();
     cx.notify();
@@ -661,12 +751,9 @@ fn start_upload(
             .unwrap_or_else(|error| Err(AppError::Storage(format!("附件上传任务异常：{error}"))));
         let _ = view.update(cx, |app, cx| {
             if let Some(wb) = app.workbench.as_mut() {
-                wb.attachment_panel_mut(source_type).finish_upload(
-                    source_type,
-                    source_id,
-                    generation,
-                    result,
-                );
+                if let Some(panel) = wb.attachment_panel_mut(source_type) {
+                    panel.finish_upload(source_type, source_id, generation, result);
+                }
             }
             cx.notify();
             true
@@ -684,8 +771,11 @@ fn start_download(
     cx: &mut Context<CablePilotApp>,
 ) {
     let wb = app.workbench.as_mut().unwrap();
-    wb.attachment_panel_mut(source_type).busy = true;
-    wb.attachment_panel_mut(source_type).message = None;
+    let Some(panel) = wb.attachment_panel_mut(source_type) else {
+        return;
+    };
+    panel.busy = true;
+    panel.message = None;
     let backend = wb.backend.clone();
     let runtime = wb.runtime.clone();
     let attachment_id = attachment.id;
@@ -702,13 +792,15 @@ fn start_download(
             Err(error) => {
                 let _ = view.update(cx, |app, cx| {
                     if let Some(wb) = app.workbench.as_mut() {
-                        wb.attachment_panel_mut(source_type).finish_busy_error(
-                            source_type,
-                            source_id,
-                            generation,
-                            "附件下载",
-                            error,
-                        );
+                        if let Some(panel) = wb.attachment_panel_mut(source_type) {
+                            panel.finish_busy_error(
+                                source_type,
+                                source_id,
+                                generation,
+                                "附件下载",
+                                error,
+                            );
+                        }
                     }
                     cx.notify();
                     true
@@ -731,7 +823,9 @@ fn start_download(
         let Some(target) = target else {
             let _ = view.update(cx, |app, cx| {
                 if let Some(wb) = app.workbench.as_mut() {
-                    let panel = wb.attachment_panel_mut(source_type);
+                    let Some(panel) = wb.attachment_panel_mut(source_type) else {
+                        return true;
+                    };
                     if panel.is_current(source_type, source_id, generation) {
                         panel.busy = false;
                         panel.message = Some(PanelMessage::Info("已取消附件另存".into()));
@@ -754,7 +848,9 @@ fn start_download(
             .unwrap_or_else(|error| Err(AppError::Storage(format!("附件写入任务异常：{error}"))));
         let _ = view.update(cx, |app, cx| {
             if let Some(wb) = app.workbench.as_mut() {
-                let panel = wb.attachment_panel_mut(source_type);
+                let Some(panel) = wb.attachment_panel_mut(source_type) else {
+                    return true;
+                };
                 if panel.is_current(source_type, source_id, generation) {
                     panel.busy = false;
                     panel.message = Some(match write {
@@ -781,8 +877,11 @@ fn start_verification(
     cx: &mut Context<CablePilotApp>,
 ) {
     let wb = app.workbench.as_mut().unwrap();
-    wb.attachment_panel_mut(source_type).busy = true;
-    wb.attachment_panel_mut(source_type).message = None;
+    let Some(panel) = wb.attachment_panel_mut(source_type) else {
+        return;
+    };
+    panel.busy = true;
+    panel.message = None;
     let backend = wb.backend.clone();
     let runtime = wb.runtime.clone();
     cx.notify();
@@ -798,7 +897,9 @@ fn start_verification(
             .unwrap_or_else(|error| Err(AppError::Storage(format!("附件核验任务异常：{error}"))));
         let _ = view.update(cx, |app, cx| {
             if let Some(wb) = app.workbench.as_mut() {
-                let panel = wb.attachment_panel_mut(source_type);
+                let Some(panel) = wb.attachment_panel_mut(source_type) else {
+                    return true;
+                };
                 if panel.is_current(source_type, source_id, generation) {
                     panel.busy = false;
                     match result {
@@ -852,13 +953,13 @@ fn readable_size(bytes: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{AttachmentPanel, PanelMessage};
-    use crate::backend::UploadAttachmentInput;
+    use super::{attachment_access, select_attachment_source, AttachmentPanel, PanelMessage};
+    use crate::backend::{UploadAttachmentInput, WorkspaceAccess};
     use cablepilot_core::domain::attachment::{
         Attachment, AttachmentSourceType, AttachmentVisibility,
     };
+    use cablepilot_core::domain::identity::permission;
     use cablepilot_core::AppError;
-    use time::macros::datetime;
     use uuid::Uuid;
 
     fn request(source_type: AttachmentSourceType, source_id: Uuid) -> UploadAttachmentInput {
@@ -887,7 +988,7 @@ mod tests {
             "mime_type": "application/pdf",
             "acl": {"visibility": "organization", "read_permission": source_type.read_permission()},
             "created_by": Uuid::new_v4(),
-            "created_at": datetime!(2026-01-01 00:00:00 UTC),
+            "created_at": "2026-01-01T00:00:00Z",
         }))
         .unwrap()
     }
@@ -956,6 +1057,29 @@ mod tests {
     }
 
     #[test]
+    fn validation_upload_error_clears_unknown_request() {
+        let source_type = AttachmentSourceType::GoodsReceipt;
+        let source_id = Uuid::new_v4();
+        let mut panel = AttachmentPanel::default();
+        panel.reset_for(source_type, source_id);
+        let generation = panel.generation;
+        panel
+            .pending_upload
+            .prepare(request(source_type, source_id));
+
+        panel.finish_upload(
+            source_type,
+            source_id,
+            generation,
+            Err(AppError::Validation("附件超过大小上限".into())),
+        );
+
+        assert!(!panel.busy);
+        assert!(!panel.pending_upload.has_request());
+        assert!(matches!(panel.message, Some(PanelMessage::Error(_))));
+    }
+
+    #[test]
     fn stale_completion_cannot_overwrite_another_source_with_the_same_id() {
         let source_id = Uuid::new_v4();
         let mut panel = AttachmentPanel::default();
@@ -991,5 +1115,100 @@ mod tests {
             AttachmentSourceType::PurchaseOrder
         );
         assert!(!panel.loading && !panel.busy);
+    }
+
+    #[test]
+    fn newly_wired_detail_sources_switch_safely_with_the_same_object_id() {
+        let source_id = Uuid::new_v4();
+        let mut panel = AttachmentPanel::default();
+        panel.reset_for(AttachmentSourceType::BusinessPartner, source_id);
+        let stale_generation = panel.generation;
+        for source_type in [
+            AttachmentSourceType::SalesQuote,
+            AttachmentSourceType::GoodsReceipt,
+            AttachmentSourceType::QualityInspection,
+        ] {
+            panel.reset_for(source_type, source_id);
+        }
+        let current_generation = panel.generation;
+
+        panel.finish_load(
+            AttachmentSourceType::BusinessPartner,
+            source_id,
+            stale_generation,
+            Ok(vec![attachment(
+                AttachmentSourceType::BusinessPartner,
+                source_id,
+            )]),
+        );
+        assert!(panel.items.is_empty());
+        assert!(panel.loading && panel.busy);
+
+        panel.finish_load(
+            AttachmentSourceType::QualityInspection,
+            source_id,
+            current_generation,
+            Ok(vec![attachment(
+                AttachmentSourceType::QualityInspection,
+                source_id,
+            )]),
+        );
+        assert_eq!(panel.items.len(), 1);
+        assert_eq!(
+            panel.items[0].source_type,
+            AttachmentSourceType::QualityInspection
+        );
+    }
+
+    #[test]
+    fn attachment_selection_toggles_clear_and_blocks_busy_navigation() {
+        let first = Uuid::new_v4();
+        let second = Uuid::new_v4();
+        let mut panel = AttachmentPanel::default();
+        let mut selected = None;
+
+        assert!(select_attachment_source(&mut panel, &mut selected, first));
+        assert_eq!(selected, Some(first));
+        panel.busy = true;
+        assert!(!select_attachment_source(&mut panel, &mut selected, second));
+        assert_eq!(selected, Some(first));
+
+        panel.busy = false;
+        panel
+            .pending_upload
+            .prepare(request(AttachmentSourceType::BusinessPartner, first));
+        assert!(!select_attachment_source(&mut panel, &mut selected, second));
+        assert_eq!(selected, Some(first));
+        assert!(panel.pending_upload.has_request());
+
+        panel.pending_upload.clear();
+        assert!(select_attachment_source(&mut panel, &mut selected, first));
+        assert_eq!(selected, None);
+        assert!(panel.source_type.is_none());
+        assert!(panel.items.is_empty());
+        assert!(!panel.is_blocking());
+    }
+
+    #[test]
+    fn quality_attachments_allow_inventory_view_but_require_adjust_to_upload() {
+        let access = WorkspaceAccess {
+            display_name: "质检查看员".into(),
+            permissions: vec![permission::INVENTORY_VIEW.into()],
+            unavailable_modules: Vec::new(),
+            reel_asset_amounts_redacted: false,
+        };
+        assert_eq!(
+            attachment_access(&access, AttachmentSourceType::QualityInspection),
+            (true, false)
+        );
+
+        let mut adjuster = access;
+        adjuster
+            .permissions
+            .push(permission::INVENTORY_ADJUST.into());
+        assert_eq!(
+            attachment_access(&adjuster, AttachmentSourceType::QualityInspection),
+            (true, true)
+        );
     }
 }

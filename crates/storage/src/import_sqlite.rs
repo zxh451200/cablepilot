@@ -300,6 +300,13 @@ impl SqliteTransaction {
         Ok(())
     }
 
+    pub(crate) async fn insert_import_rows(&mut self, rows: &[ImportRow]) -> Result<(), AppError> {
+        for row in rows {
+            self.insert_import_row(row).await?;
+        }
+        Ok(())
+    }
+
     pub(crate) async fn update_import_rows(
         &mut self,
         import_job_id: DocumentId,

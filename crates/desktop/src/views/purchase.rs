@@ -36,9 +36,11 @@ pub struct PurchaseForm {
     selected_order: Option<Uuid>,
     /// 附件面板独立选择，避免收货表单清除附件待重试请求。
     attachment_order: Option<Uuid>,
+    pub(crate) attachment_receipt: Option<Uuid>,
     /// 收货草稿行。
     receipt_lines: Vec<ReceiptDraftLine>,
     pub(crate) attachments: crate::views::attachments::AttachmentPanel,
+    pub(crate) receipt_attachments: crate::views::attachments::AttachmentPanel,
 }
 
 struct OrderDraftLine {
@@ -146,21 +148,26 @@ pub fn render(
         let order_id = order.id;
         let version = order.version;
         let line_count = lines.len();
+        let attachment_selected = wb.purchase_form.attachment_order == Some(order_id);
         let mut actions = div().flex().flex_row().flex_wrap().gap_1();
         actions = actions.child(action_button(
             format!("po-attachments-{order_id}"),
-            "附件",
+            if attachment_selected {
+                "收起附件"
+            } else {
+                "附件"
+            },
             cx,
             move |app, cx| {
                 let wb = app.workbench.as_mut().unwrap();
-                if wb.purchase_form.attachments.is_blocking()
-                    && wb.purchase_form.attachment_order != Some(order_id)
-                {
+                let form = &mut wb.purchase_form;
+                if !attachments::select_attachment_source(
+                    &mut form.attachments,
+                    &mut form.attachment_order,
+                    order_id,
+                ) {
                     wb.set_error("附件正在处理或上传结果待确认，暂不能切换采购订单。");
-                    cx.notify();
-                    return;
                 }
-                wb.purchase_form.attachment_order = Some(order_id);
                 cx.notify();
             },
         ));
@@ -273,7 +280,29 @@ pub fn render(
             GoodsReceiptStatus::Draft => "草稿",
             GoodsReceiptStatus::Posted => "已过账",
         };
+        let attachment_selected = wb.purchase_form.attachment_receipt == Some(receipt_id);
         let mut actions = div().flex().flex_row().flex_wrap().gap_1();
+        actions = actions.child(action_button(
+            format!("gr-attachments-{receipt_id}"),
+            if attachment_selected {
+                "收起附件"
+            } else {
+                "附件"
+            },
+            cx,
+            move |app, cx| {
+                let wb = app.workbench.as_mut().unwrap();
+                let form = &mut wb.purchase_form;
+                if !attachments::select_attachment_source(
+                    &mut form.receipt_attachments,
+                    &mut form.attachment_receipt,
+                    receipt_id,
+                ) {
+                    wb.set_error("附件正在处理或上传结果待确认，暂不能切换收货单。");
+                }
+                cx.notify();
+            },
+        ));
         if receipt.status == GoodsReceiptStatus::Draft {
             actions = actions.child(action_button(
                 format!("gr-post-{receipt_id}"),
@@ -321,6 +350,32 @@ pub fn render(
         ));
     }
 
+    let selected_goods_receipt = wb.purchase_form.attachment_receipt.and_then(|receipt_id| {
+        wb.goods_receipts
+            .iter()
+            .find(|(receipt, _)| receipt.id == receipt_id)
+            .map(|(receipt, _)| receipt.clone())
+    });
+    let selected_receipt_attachments = if let Some(receipt) = selected_goods_receipt {
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(section_title(&format!(
+                "收货单附件 · {}",
+                receipt.document_no
+            )))
+            .child(attachments::render(
+                wb,
+                cablepilot_core::domain::attachment::AttachmentSourceType::GoodsReceipt,
+                receipt.id,
+                cx,
+            ))
+            .into_any_element()
+    } else {
+        div().into_any_element()
+    };
+
     // ---- 收货表单（选中订单后出现）----
     let receipt_form = render_receipt_form(wb, window, cx);
 
@@ -336,6 +391,7 @@ pub fn render(
         .child(create_order)
         .child(section_title("收货单"))
         .child(receipt_table)
+        .child(selected_receipt_attachments)
         .child(receipt_form)
         .into_any_element()
 }

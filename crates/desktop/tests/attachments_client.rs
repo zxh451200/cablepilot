@@ -1,16 +1,20 @@
 //! 附件桌面后端回归：Solo 直调 AttachmentService，Business 走真实 Axum HTTP。
 
 use cablepilot_core::ai::AiToolRegistry;
-use cablepilot_core::domain::attachment::{AttachmentSourceType, AttachmentVisibility};
+use cablepilot_core::domain::attachment::{
+    AttachmentSourceType, AttachmentVisibility, MAX_ATTACHMENT_BYTES,
+};
 use cablepilot_core::domain::identity::{permission, AuthContext};
+use cablepilot_core::domain::reel::QualityStatus;
 use cablepilot_core::export::ExportService;
 use cablepilot_core::services::{
     AttachmentService, FinanceService, FulfillmentService, IdentityService, InventoryService,
     PartnerService, PurchaseService, QualityService, SalesService, SetupService,
 };
 use cablepilot_desktop::backend::{
-    BusinessBackend, CreateOrderInput, CreatePartnerInput, CreateSalesOrderInput, ServerConfig,
-    SoloBackend, UploadAttachmentInput, WorkspaceBackend,
+    BusinessBackend, CreateOrderInput, CreatePartnerInput, CreateQuoteInput, CreateQuoteLineInput,
+    CreateReceiptInput, CreateReceiptLineInput, CreateSalesOrderInput, ReceiveInput, ServerConfig,
+    SoloBackend, SubmitQualityInput, UploadAttachmentInput, WorkspaceBackend,
 };
 use cablepilot_server::state::AppState;
 use sha2::{Digest, Sha256};
@@ -56,6 +60,7 @@ async fn business_backend(object_root: std::path::PathBuf) -> BusinessBackend {
                 .map(|item| item.to_string())
                 .collect(),
             authorization: cablepilot_core::domain::identity::AuthorizationPolicy::unrestricted(),
+            team_ids: Vec::new(),
         },
     };
     let database: Arc<dyn cablepilot_core::repository::Database> = db.clone();
@@ -174,7 +179,7 @@ async fn exercise_attachment_lifecycle(backend: Arc<dyn WorkspaceBackend>) {
         vec![uploaded]
     );
 
-    // 同一通用 Backend 契约必须覆盖销售订单和采购订单，而不是仅 SKU。
+    // 同一通用 Backend 契约覆盖所有通用面板来源；销售交付仍由物流凭证专用流程验证。
     let partner = backend
         .create_partner(CreatePartnerInput {
             partner_code: "ATTACH-BOTH".into(),
@@ -191,6 +196,7 @@ async fn exercise_attachment_lifecycle(backend: Arc<dyn WorkspaceBackend>) {
     let (sales_order, _) = backend
         .create_sales_order(CreateSalesOrderInput {
             customer_id: partner.id,
+            team_id: None,
             lines: vec![cablepilot_desktop::backend::CreateSalesOrderLineInput {
                 sku_id: sku.id,
                 ordered_qty: rust_decimal::Decimal::ONE,
@@ -213,9 +219,68 @@ async fn exercise_attachment_lifecycle(backend: Arc<dyn WorkspaceBackend>) {
         })
         .await
         .unwrap();
+    let (quote, _) = backend
+        .create_quote(CreateQuoteInput {
+            customer_id: partner.id,
+            team_id: None,
+            lines: vec![CreateQuoteLineInput {
+                sku_id: sku.id,
+                quoted_qty: rust_decimal::Decimal::ONE,
+                unit_price: rust_decimal::Decimal::ONE,
+            }],
+            valid_until: None,
+            note: None,
+        })
+        .await
+        .unwrap();
+    let (goods_receipt, _) = backend
+        .create_goods_receipt(CreateReceiptInput {
+            purchase_order_id: None,
+            lines: vec![CreateReceiptLineInput {
+                purchase_order_line_id: None,
+                sku_id: sku.id,
+                reel_code: "ATTACH-GR-001".into(),
+                lot_code: None,
+                received_length_m: rust_decimal::Decimal::ONE,
+                cost_value: rust_decimal::Decimal::ONE,
+                quality_status: QualityStatus::Released,
+            }],
+            note: None,
+        })
+        .await
+        .unwrap();
+    let quality_reel = backend
+        .receive_reel(ReceiveInput {
+            sku_id: sku.id,
+            reel_code: "ATTACH-QUALITY-001".into(),
+            lot_code: None,
+            length_m: rust_decimal::Decimal::ONE,
+            cost_value: rust_decimal::Decimal::ONE,
+            quality_status: QualityStatus::Released,
+        })
+        .await
+        .unwrap()
+        .reel;
+    let quality_inspection = backend
+        .submit_quality_inspection(SubmitQualityInput {
+            reel_id: quality_reel.id,
+            reason: "附件来源检查".into(),
+            expected_reel_version: quality_reel.version,
+            idempotency_key: "attachment-quality-inspection-50".into(),
+        })
+        .await
+        .unwrap()
+        .inspection;
     for (source_type, source_id) in [
+        (AttachmentSourceType::BusinessPartner, partner.id),
+        (AttachmentSourceType::SalesQuote, quote.id),
         (AttachmentSourceType::SalesOrder, sales_order.id),
         (AttachmentSourceType::PurchaseOrder, purchase_order.id),
+        (AttachmentSourceType::GoodsReceipt, goods_receipt.id),
+        (
+            AttachmentSourceType::QualityInspection,
+            quality_inspection.id,
+        ),
     ] {
         let content = b"%PDF-1.7\norder-attachment".to_vec();
         let request = upload_input_for(
@@ -254,6 +319,36 @@ async fn exercise_attachment_lifecycle(backend: Arc<dyn WorkspaceBackend>) {
         backend.upload_attachment(missing_source).await,
         Err(cablepilot_core::AppError::NotFound(_))
     ));
+
+    // Solo 直接返回 core 校验错误，Business 经 HTTP 返回 422；两者都必须视为确定失败，
+    // 不能进入“结果未知” pending_upload 重试状态。
+    let before_oversized = backend
+        .list_attachments(AttachmentSourceType::ProductSku, sku.id)
+        .await
+        .unwrap();
+    let oversized = upload_input(
+        sku.id,
+        vec![b' '; (MAX_ATTACHMENT_BYTES + 1) as usize],
+        "attachment-oversized-50",
+    );
+    let error = backend.upload_attachment(oversized).await.unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            cablepilot_core::AppError::Validation(_)
+                | cablepilot_core::AppError::Domain(
+                    cablepilot_core::domain::DomainError::AttachmentValidation(_)
+                )
+        ),
+        "oversized upload must be a definite failure, got {error:?}"
+    );
+    assert_eq!(
+        backend
+            .list_attachments(AttachmentSourceType::ProductSku, sku.id)
+            .await
+            .unwrap(),
+        before_oversized
+    );
 }
 
 #[tokio::test]

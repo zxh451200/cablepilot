@@ -6,14 +6,18 @@
 //!
 //! 两个实现各自维护 SQL 和迁移（`migrations/sqlite`、`migrations/postgres`），业务规则只在 `cablepilot-core`。
 
+mod ai_control;
 mod invoice_postgres;
 mod invoice_sqlite;
 mod knowledge_postgres;
 mod knowledge_sqlite;
 mod object_store;
 mod postgres;
+mod reel_asset_postgres;
+mod reel_asset_sqlite;
 mod sqlite;
 
+pub use ai_control::{PostgresAiUsageStore, SqliteAiUsageStore};
 pub use knowledge_postgres::PostgresKnowledgeStore;
 pub use knowledge_sqlite::SqliteKnowledgeStore;
 pub use object_store::FileSystemAttachmentStore;

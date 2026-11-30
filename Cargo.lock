@@ -1025,6 +1025,7 @@ dependencies = [
  "cablepilot-core",
  "cablepilot-server",
  "cablepilot-storage",
+ "cablepilot-updater",
  "directories",
  "embed-resource",
  "gpui-kit",
@@ -1089,6 +1090,24 @@ dependencies = [
  "time",
  "tokio",
  "uuid",
+]
+
+[[package]]
+name = "cablepilot-updater"
+version = "2.4.0"
+dependencies = [
+ "base64 0.22.1",
+ "clap",
+ "hex",
+ "rand 0.8.8",
+ "rsa",
+ "semver",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.21",
+ "zip 0.6.6",
 ]
 
 [[package]]
@@ -6334,6 +6353,7 @@ dependencies = [
  "pkcs1",
  "pkcs8",
  "rand_core 0.6.4",
+ "sha2 0.10.9",
  "signature",
  "spki",
  "subtle",

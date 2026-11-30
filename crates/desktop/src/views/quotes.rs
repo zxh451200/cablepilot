@@ -2,6 +2,7 @@
 
 use crate::app::CablePilotApp;
 use crate::theme::{self, color};
+use crate::views::attachments;
 use crate::workbench::{field, section_title};
 use cablepilot_core::domain::partner::PartnerType;
 use cablepilot_core::domain::quote::QuoteStatus;
@@ -16,7 +17,10 @@ pub struct QuotesForm {
     customer_id: Option<Uuid>,
     lines: Vec<QuoteLineDraft>,
     valid_until: Option<Entity<InputState>>,
+    team_id: Option<Entity<InputState>>,
     note: Option<Entity<InputState>>,
+    attachment_quote: Option<Uuid>,
+    pub(crate) attachments: attachments::AttachmentPanel,
 }
 
 struct QuoteLineDraft {
@@ -31,6 +35,10 @@ impl QuotesForm {
         if self.valid_until.is_none() {
             self.valid_until =
                 Some(cx.new(|cx| InputState::new(window, cx).placeholder("YYYY-MM-DD，可留空")));
+        }
+        if self.team_id.is_none() {
+            self.team_id =
+                Some(cx.new(|cx| InputState::new(window, cx).placeholder("团队 ID，可留空")));
         }
         if self.note.is_none() {
             self.note =
@@ -59,7 +67,10 @@ impl QuotesForm {
             }
         }
         self.customer_id = None;
-        for entity in [&self.valid_until, &self.note].into_iter().flatten() {
+        for entity in [&self.valid_until, &self.team_id, &self.note]
+            .into_iter()
+            .flatten()
+        {
             entity.update(cx, |state, state_cx| state.set_value("", window, state_cx));
         }
     }
@@ -172,7 +183,30 @@ pub fn render(
             .find(|partner| partner.id == quote.customer_id)
             .map(|partner| partner.display_name.clone())
             .unwrap_or_default();
+        let quote_id = quote.id;
+        let attachment_selected = wb.quote_form.attachment_quote == Some(quote_id);
         let mut actions = div().flex().flex_row().flex_wrap().gap_1();
+        actions = actions.child(action_button(
+            format!("quote-attachments-{quote_id}"),
+            if attachment_selected {
+                "收起附件"
+            } else {
+                "附件"
+            },
+            cx,
+            move |app, cx| {
+                let wb = app.workbench.as_mut().unwrap();
+                let form = &mut wb.quote_form;
+                if !attachments::select_attachment_source(
+                    &mut form.attachments,
+                    &mut form.attachment_quote,
+                    quote_id,
+                ) {
+                    wb.set_error("附件正在处理或上传结果待确认，暂不能切换销售报价。");
+                }
+                cx.notify();
+            },
+        ));
         if quote.status == QuoteStatus::Draft {
             let quote_id = quote.id;
             let version = quote.version;
@@ -295,6 +329,32 @@ pub fn render(
         );
     }
 
+    let selected_quote = wb.quote_form.attachment_quote.and_then(|quote_id| {
+        wb.sales_quotes
+            .iter()
+            .find(|(quote, _)| quote.id == quote_id)
+            .map(|(quote, _)| quote.clone())
+    });
+    let selected_quote_attachments = if let Some(quote) = selected_quote {
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(section_title(&format!(
+                "销售报价附件 · {}",
+                quote.document_no
+            )))
+            .child(attachments::render(
+                wb,
+                cablepilot_core::domain::attachment::AttachmentSourceType::SalesQuote,
+                quote.id,
+                cx,
+            ))
+            .into_any_element()
+    } else {
+        div().into_any_element()
+    };
+
     let create_form = render_create_form(wb, &customers, window, cx);
     div()
         .flex()
@@ -304,6 +364,7 @@ pub fn render(
         .child(pending_table)
         .child(section_title("全部报价"))
         .child(quote_table)
+        .child(selected_quote_attachments)
         .child(create_form)
         .into_any_element()
 }
@@ -424,6 +485,7 @@ fn render_create_form(
     }
 
     let valid_until = wb.quote_form.valid_until.clone().unwrap();
+    let team_id = wb.quote_form.team_id.clone().unwrap();
     let note = wb.quote_form.note.clone().unwrap();
     div()
         .flex()
@@ -458,6 +520,7 @@ fn render_create_form(
                 .flex_row()
                 .gap_4()
                 .child(field("有效期", &valid_until, 200.))
+                .child(field("团队 ID", &team_id, 280.))
                 .child(field("备注", &note, 280.)),
         )
         .child(
@@ -509,6 +572,7 @@ fn render_create_form(
                         let note = crate::workbench::text_of(&wb.quote_form.note, cx);
                         let input = crate::backend::CreateQuoteInput {
                             customer_id,
+                            team_id: None,
                             lines,
                             valid_until: (!valid_until.trim().is_empty())
                                 .then(|| valid_until.trim().to_string()),

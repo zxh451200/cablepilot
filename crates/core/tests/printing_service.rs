@@ -101,6 +101,7 @@ fn test_actor(tenant_id: TenantId, _organization_id: OrganizationId) -> AuthCont
             .map(|value| value.to_string())
             .collect(),
         authorization: AuthorizationPolicy::unrestricted(),
+        team_ids: Vec::new(),
     }
 }
 

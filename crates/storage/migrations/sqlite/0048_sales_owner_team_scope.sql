@@ -1,0 +1,32 @@
+-- 负责人/团队数据范围：团队与成员按租户隔离，历史销售单据保持 NULL。
+CREATE TABLE teams (
+    id          TEXT NOT NULL,
+    tenant_id   TEXT NOT NULL REFERENCES tenants(id),
+    team_code   TEXT NOT NULL,
+    team_name   TEXT NOT NULL,
+    status      TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','inactive')),
+    version     INTEGER NOT NULL DEFAULT 1,
+    created_at  TEXT NOT NULL,
+    updated_at  TEXT NOT NULL,
+    PRIMARY KEY (id),
+    UNIQUE (tenant_id, id),
+    UNIQUE (tenant_id, team_code)
+);
+
+CREATE TABLE team_members (
+    tenant_id TEXT NOT NULL,
+    team_id   TEXT NOT NULL,
+    user_id   TEXT NOT NULL,
+    joined_at TEXT NOT NULL,
+    PRIMARY KEY (team_id, user_id),
+    FOREIGN KEY (tenant_id, team_id) REFERENCES teams(tenant_id, id) ON DELETE CASCADE,
+    FOREIGN KEY (tenant_id, user_id) REFERENCES tenant_users(tenant_id, user_id) ON DELETE CASCADE
+);
+CREATE INDEX idx_team_members_user ON team_members (tenant_id, user_id);
+
+ALTER TABLE sales_quotes ADD COLUMN owner_user_id TEXT NULL REFERENCES user_accounts(id) ON DELETE SET NULL;
+ALTER TABLE sales_quotes ADD COLUMN team_id TEXT NULL;
+ALTER TABLE sales_orders ADD COLUMN owner_user_id TEXT NULL REFERENCES user_accounts(id) ON DELETE SET NULL;
+ALTER TABLE sales_orders ADD COLUMN team_id TEXT NULL;
+CREATE INDEX idx_sales_quotes_scope ON sales_quotes (tenant_id, owner_user_id, team_id);
+CREATE INDEX idx_sales_orders_scope ON sales_orders (tenant_id, owner_user_id, team_id);

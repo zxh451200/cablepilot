@@ -1,0 +1,27 @@
+[package]
+name = "cablepilot-updater"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Signed Windows update policy and application. Download URLs are deliberately
+# absent: callers fetch manifests/packages themselves over TLS.
+[dependencies]
+base64 = "0.22"
+clap.workspace = true
+hex.workspace = true
+rsa = { version = "0.9", default-features = false, features = ["std", "sha2"] }
+semver = { version = "1", features = ["serde"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+zip = { version = "0.6", default-features = false, features = ["deflate"] }
+
+[dev-dependencies]
+rand = { version = "0.8", features = ["getrandom"] }
+rsa = { version = "0.9", default-features = false, features = ["std", "sha2"] }
+tempfile.workspace = true

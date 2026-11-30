@@ -54,6 +54,7 @@ pub async fn me(auth: Auth) -> Json<serde_json::Value> {
         "user_id": auth.user_id,
         "display_name": auth.display_name,
         "permissions": auth.permissions,
+        "reel_asset_amounts_redacted": !auth.allows_field("finance.amount"),
     }))
 }
 

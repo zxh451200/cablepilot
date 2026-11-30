@@ -12,6 +12,7 @@ mod purchase;
 mod purchase_return;
 mod quality;
 mod quote;
+mod reel_asset;
 mod reel_storage;
 mod reservation;
 mod sales;
@@ -23,7 +24,7 @@ pub use finance::{
     finance_aging_contract, finance_cross_document_allocation_and_reversal_contract,
     finance_cross_document_concurrency_contract, finance_idempotency_and_concurrency,
     finance_lifecycle, finance_partner_allocation_boundary_contract,
-    finance_reversal_concurrency_and_lock_order_contract,
+    finance_reversal_concurrency_and_lock_order_contract, finance_void_timing_aging_contract,
 };
 pub use fulfillment::{
     fulfillment_actor_and_version_guard_contract, fulfillment_concurrent_start_contract,
@@ -32,7 +33,10 @@ pub use fulfillment::{
 pub use identity::identity_role_governance_contract;
 pub use import::import_lifecycle_contract;
 #[allow(unused_imports)]
-pub use location::{reel_event_location_scope_contract, sqlite_location_storage_contract};
+pub use location::{
+    reel_event_location_scope_contract, sqlite_location_storage_contract,
+    warehouse_zone_storage_contract,
+};
 pub use print::{
     print_jobs_cas_snapshot_and_rollback_contract, print_jobs_read_isolation_and_filters_contract,
 };
@@ -46,6 +50,7 @@ pub use purchase_return::{
 };
 pub use quality::{quality_concurrency_contract, quality_lifecycle_and_storage_contract};
 pub use quote::quote_lifecycle;
+pub use reel_asset::reel_asset_storage_contract;
 pub use reel_storage::{
     reel_transfer_freeze_concurrency_contract, reel_transfer_freeze_storage_contract,
 };

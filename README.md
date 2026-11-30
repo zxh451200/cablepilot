@@ -28,6 +28,16 @@
 不使用 GPL / AGPL / SSPL / 需要商业授权的组件（规格 0.1 第 10 条）。
 引入新依赖前先核对许可证，并在本表补一行。
 
+### 依赖发布检查
+
+```powershell
+cargo deny --locked check advisories bans licenses sources
+pwsh -NoProfile -File scripts/generate-sbom.ps1 -OutputPath D:\tmp\cablepilot-sbom.json
+pwsh -NoProfile -File scripts/audit-dependencies.ps1 -ReportPath D:\tmp\cablepilot-audit.json
+```
+
+SBOM 使用 CycloneDX 1.6，包哈希取自 `Cargo.lock`。审计脚本发现漏洞时默认以非零退出码阻止发布；`-ReportOnly` 仅用于采集报告，不能视为通过。未维护警告单独报告，发布时仍需人工评估。
+
 ## 目录结构
 
 ```
@@ -246,9 +256,15 @@ cargo run -p cablepilot-server -- serve
 
 Ollama 将 `CABLEPILOT_AI_PROVIDER` 设为 `ollama`，`BASE_URL` 设为服务根地址（例如本机 `http://127.0.0.1:11434`，不要带 `/v1`）。密钥不写入业务配置、响应或审计；修改 Provider/嵌入模型后应重新建立知识索引。授权接口位于 `/api/v1/ai/chat`、`/ai/knowledge`、`/ai/knowledge/search`、`/ai/grounded-chat`、`/ai/provider` 与 `/ai/evaluations`。
 
+### 健康检查、诊断与本地许可
+
+- `GET /api/v1/health` 无需登录，只返回固定状态分类，不暴露数据库错误、业务数据或任务输入/输出。配置数据库时同时检查公司数据、未发布 Outbox 和失败后台任务；单次检查有 3 秒上限，积压或失败任务返回 `degraded`，数据库不可用返回 503。
+- 桌面“系统设置 → 诊断”在用户选择保存路径后，于后台生成本地 ZIP。归档仅含 `diagnostic.json` 与 `README.txt`，收集应用版本、数据库/schema、备份、附件数量和许可元数据，不包含令牌、密码、服务器地址、业务行、附件内容、环境变量或原始数据库错误。
+- 本地 `license.json` 是离线结构校验，不是加密许可；许可到期或版本不足只作提示，不阻止业务数据访问、备份和导出。Advanced 功能仍需服务端授权，当前没有可绕过校验的高级业务入口。
+
 ### PostgreSQL 备份与隔离恢复
 
-以下命令使用 PostgreSQL 官方客户端。Business 备份是数据库、附件元数据和附件对象组成的同一 schema-2 恢复点；备份脚本通过导出快照与附件表共享锁保证一致性，恢复脚本在发布对象目录前逐项核对租户、组织、元数据、对象集合、大小和 SHA-256。旧版仅含数据库的备份不再被恢复脚本接受。
+以下命令使用 PostgreSQL 官方客户端。Business 逻辑备份是数据库、附件元数据和附件对象组成的同一 schema-2 恢复点；备份脚本通过导出快照与附件表共享锁保证一致性，恢复脚本在发布对象目录前逐项核对租户、组织、元数据、对象集合、大小和 SHA-256。旧版仅含数据库的备份不再被恢复脚本接受。
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/backup-postgres.ps1 -DatabaseUrl $env:DATABASE_URL -OutputDirectory backups -AttachmentDirectory $env:ATTACHMENT_DIRECTORY
@@ -256,7 +272,35 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/restore-postgres.ps1
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/test-postgres-recovery.ps1 -SourceDatabaseUrl $env:DATABASE_URL -BackupPath backups/cablepilot-YYYYMMDDTHHMMSSZ.dump
 ```
 
-恢复目标库默认必须为空，附件目标目录必须尚不存在，拒绝覆盖和跨租户恢复。演练脚本创建唯一临时库和临时附件目录，逐表比对行数，并比对附件元数据、对象集合及哈希，结束后只删除该脚本创建的临时资源。脚本语法已检查，但当前环境没有 PostgreSQL 18.7 实例，真实备份、PITR 与季度恢复演练仍未实测。
+恢复目标库默认必须为空，附件目标目录必须尚不存在，拒绝覆盖和跨租户恢复。演练脚本创建唯一临时库和临时附件目录，逐表比对行数，并比对附件元数据、对象集合及哈希，结束后只删除该脚本创建的临时资源。
+
+### PostgreSQL WAL 归档与 PITR（数据库）
+
+WAL/PITR 脚本已实现，但**只覆盖 PostgreSQL 集群，不包含附件对象**。附件必须另做冻结写入/导出快照或存储级一致性快照，并与对应恢复点关联；不能把 PITR 称为附件的一致备份。WAL 归档目录还应由企业备份流程加密、异地复制和独立保管。
+
+```powershell
+# 默认 DryRun：执行 SHOW 检查并打印配置/ALTER SYSTEM 计划，不修改服务器。
+# ArchiveDirectory 必须由调用者显式加一层双引号；不接受未加引号的路径。
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/configure-postgres-pitr.ps1 -DatabaseUrl $env:DATABASE_URL -ArchiveDirectory '"D:\postgres\wal-archive"' -WalLevel replica -MaxWalSenders 10 -WalKeepSizeMB 1024 -ArchiveTimeoutSeconds 300
+# 仅超级用户可显式 -Apply；脚本执行 ALTER SYSTEM + pg_reload_conf()，不会自动重启。
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/configure-postgres-pitr.ps1 -DatabaseUrl $env:DATABASE_URL -ArchiveDirectory '"D:\postgres\wal-archive"' -Apply
+
+# 一致物理基础备份；输出目录的下一级是新的 base 目录，旁挂 manifest/SHA256。
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/backup-postgres-base.ps1 -DatabaseUrl $env:DATABASE_URL -OutputDirectory backups -WalArchiveDirectory 'D:\postgres\wal-archive'
+
+# 默认只校验基础备份文件哈希、manifest 和 WAL 段，生成本地/控制台恢复计划。
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/restore-postgres-pitr.ps1 -BaseBackupPath backups/cablepilot-base-YYYYMMDDTHHMMSSZ-xxxxxxxx -WalArchiveDirectory 'D:\postgres\wal-archive' -TargetDataDirectory 'D:\pitr-drill\data' -RecoveryTargetTime '2026-11-29T10:30:00Z' -Port 55432 -PlanPath backups/pitr-plan.json
+# -Apply 才创建并启动恢复集群；目标目录必须仍不存在，恢复完成后保持隔离且可写。
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/restore-postgres-pitr.ps1 -BaseBackupPath backups/cablepilot-base-YYYYMMDDTHHMMSSZ-xxxxxxxx -WalArchiveDirectory 'D:\postgres\wal-archive' -TargetDataDirectory 'D:\pitr-drill\data' -RecoveryTargetTime '2026-11-29T10:30:00Z' -Port 55432 -Apply
+
+# 离线安全/AST 自测；真实演练会创建唯一临时集群，绝不连接现有实例。
+pwsh -NoProfile -File scripts/test-postgres-pitr-safety.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/test-postgres-pitr.ps1
+```
+
+PITR 配置默认 `wal_level=replica`，确有逻辑解码/复制槽需求时才用 `logical`；`archive_mode`、`max_wal_senders` 等部分设置需要重启，脚本只提示并通过批准的服务管理器重启。`restore-postgres-pitr.ps1` 的 `RecoveryTargetTime`/`RecoveryTargetXid`/`RecoveryTargetLsn` 三选一，时间必须带 `Z` 或 `+/-HH:MM`；恢复后检查 `pg_is_in_recovery()=false`、`recovery.signal` 消失、控制数据状态和基本目录/端口隔离。恢复集群继承基础备份的 `pg_hba.conf`，如需密码认证，由调用环境提供 `PGPASSWORD` 或相应认证配置。
+
+**已验证边界：** PowerShell AST 解析和离线安全断言已通过（路径引用、默认 DryRun、目标存在拒绝、WAL 缺段、基础备份哈希篡改、危险清理边界及合成恢复计划）；未连接任何 PostgreSQL。**未验证边界：** 当前环境缺少 `initdb`/`pg_ctl`/`pg_basebackup` 等工具，真实临时集群 PITR 演练在工具前置检查时明确失败，未冒充通过；真实 `SHOW`/`ALTER SYSTEM`、基础备份和恢复到中间时间点的 PostgreSQL 演练仍未完成。脚本已实现不等于当前环境已完成真实 PostgreSQL 验证。
 
 ### 手机扫码入库（Business）
 
@@ -310,6 +354,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/test-postgres-recove
 - **原生 Windows 工作台**：菜单、紧凑侧栏、多标签、数据表与状态栏层级；22 项导航支持展开/折叠并恢复，窗口位置与大小持久化，打印中心可独立于销售模块打开
 - **原生打印中心**：首发覆盖 A4/A5 销售订单、销售报价单、采购订单、收货单、销售出库单、调拨单、盘点工作表、往来对账单、质量检验单与缆盘/余料标签；统一 PrintService 冻结授权脱敏快照、来源/模板版本、参数与规范哈希，支持预览、边距、方向、打印机、份数、PDF 导出和失败重试。PDF 内嵌 Noto Sans SC，Windows 通过 GDI 提交到系统打印后台；`spooled` 仅表示已提交，不代表纸张已打印成功
 - **只读 AI 桌面面板**：通过类型化工具查询库存、盘号、订单、财务与配盘建议草稿，不直接访问 SQL，不执行过账或付款
+- **盘具借还与押金**：企业级开关、独立盘具资产、借出/归还/遗失/报废、押金负债台账与只追加流水；Solo/Business 共用领域服务，Business 额外执行对象范围与 `finance.amount` 字段权限，隐藏金额时桌面显示“已隐藏”而不是零
 
 已知边界：
 - Windows Business 客户端令牌通过 DPAPI 加密保存在本机 `setup.json`；当前仅支持 Windows 安全保存，
@@ -319,7 +364,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/test-postgres-recove
 - USB HID 扫码枪的连续扫码、GS1 规则配置与实体扫码设备验证
 - PostgreSQL 真实运行时契约尚未验证（需要测试数据库）；当前通过的是 SQLite 与 HTTP/领域自动化测试
 - Excel/CSV 导入任务、任务中心与 Outbox 恢复 Worker、受控期初库存、AI Provider/持久化 RAG/领域评测已实现；PostgreSQL 备份/隔离恢复脚本已提供但未实测
-- 借还/押金、签名安装包与自动升级、WAL/PITR 配置和真实恢复演练尚未实现
+- 盘具借还/押金已实现企业开关、独立资产台账、借还/遗失/报废、押金收取/退还/没收、字段权限与桌面入口；SQLite/HTTP/桌面自动化验证完成后仍需补充 PostgreSQL 与原生界面实机回归。签名安装包与自动升级代码已实现，真实签名、更新与回滚演练尚未完成
+- PostgreSQL WAL/PITR 配置、基础备份、隔离恢复与临时集群演练脚本已实现；当前仅通过 AST/离线安全测试，真实 PostgreSQL PITR 演练因工具/实例前置条件不足未完成，附件一致性快照仍需独立实施
 - 期初库存已完成 Core 与 HTTP 自动化闭环及桌面接线；PostgreSQL 真实库迁移/契约与桌面原生界面实机回归仍待补做
 - 报价单与质检单打印已实现授权、脱敏、版本校验和 PDF 渲染；桌面打印中心实机预览与系统后台打印回归仍待补做
 - 首次启动向导完整鼠标/键盘流程已通过；中文 IME、高 DPI、多显示器、签名安装包与自动升级仍需补充实机 GUI 验证；接口与领域行为以自动化测试为准

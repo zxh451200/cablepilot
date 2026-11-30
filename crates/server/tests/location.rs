@@ -4,7 +4,7 @@ use cablepilot_core::ai::AiToolRegistry;
 use cablepilot_core::domain::identity::{permission, AuthContext, AuthorizationPolicy, NewUser};
 use cablepilot_core::domain::ids::new_id;
 use cablepilot_core::domain::inventory::{BalanceKey, MovementKind};
-use cablepilot_core::domain::location::{WarehouseLocation, WarehouseRack};
+use cablepilot_core::domain::location::{WarehouseLocation, WarehouseRack, WarehouseZoneType};
 use cablepilot_core::domain::master::Warehouse;
 use cablepilot_core::domain::reel::QualityStatus;
 use cablepilot_core::export::ExportService;
@@ -12,6 +12,7 @@ use cablepilot_core::repository::Database as _;
 use cablepilot_core::services::inventory::{InventoryService, ReceiveReelCommand};
 use cablepilot_core::services::location::{
     CreateReelLocationMoveCommand, CreateWarehouseLocationCommand, CreateWarehouseRackCommand,
+    CreateWarehouseZoneCommand,
 };
 use cablepilot_core::services::{
     AttachmentService, FinanceService, FulfillmentService, IdentityService, PartnerService,
@@ -58,6 +59,8 @@ struct Response {
 }
 
 struct LocationFixture {
+    zone_id: Uuid,
+    zone_version: i64,
     rack_id: Uuid,
     parent_id: Uuid,
     destination_id: Uuid,
@@ -134,11 +137,35 @@ fn id(value: &Value) -> Uuid {
     Uuid::parse_str(value.as_str().unwrap()).unwrap()
 }
 
+async fn create_zone(
+    db: &Arc<SqliteDatabase>,
+    tenant_id: Uuid,
+    organization_id: Uuid,
+    warehouse_id: Uuid,
+    actor_id: Uuid,
+    code: &str,
+) -> cablepilot_core::domain::location::WarehouseZone {
+    InventoryService::new(db.clone())
+        .create_warehouse_zone(CreateWarehouseZoneCommand {
+            tenant_id,
+            organization_id,
+            warehouse_id,
+            code: code.into(),
+            name: format!("{code} 区域"),
+            zone_type: WarehouseZoneType::Normal,
+            idempotency_key: format!("fixture-zone-{code}"),
+            actor_user_id: Some(actor_id),
+        })
+        .await
+        .unwrap()
+}
+
 async fn create_rack(
     db: &Arc<SqliteDatabase>,
     tenant_id: Uuid,
     organization_id: Uuid,
     warehouse_id: Uuid,
+    zone_id: Uuid,
     actor_id: Uuid,
     code: &str,
 ) -> WarehouseRack {
@@ -147,6 +174,7 @@ async fn create_rack(
             tenant_id,
             organization_id,
             warehouse_id,
+            zone_id,
             code: code.into(),
             name: format!("{code} 货架"),
             idempotency_key: format!("fixture-rack-{code}"),
@@ -308,11 +336,30 @@ async fn spawn_server() -> Server {
         .unwrap();
     }
 
+    let other_zone = create_zone(
+        &db,
+        company.tenant_id,
+        company.organization_id,
+        other_warehouse.id,
+        admin.id,
+        "OTHER-ZONE",
+    )
+    .await;
+    let foreign_zone = create_zone(
+        &db,
+        company.tenant_id,
+        foreign_organization_id,
+        foreign_warehouse.id,
+        admin.id,
+        "FOREIGN-ZONE",
+    )
+    .await;
     let other_rack = create_rack(
         &db,
         company.tenant_id,
         company.organization_id,
         other_warehouse.id,
+        other_zone.id,
         admin.id,
         "OTHER",
     )
@@ -342,6 +389,7 @@ async fn spawn_server() -> Server {
         company.tenant_id,
         foreign_organization_id,
         foreign_warehouse.id,
+        foreign_zone.id,
         admin.id,
         "FOREIGN",
     )
@@ -430,6 +478,7 @@ async fn spawn_server() -> Server {
             display_name: "测试管理员".into(),
             permissions: permission::ALL.iter().map(|p| p.to_string()).collect(),
             authorization: AuthorizationPolicy::unrestricted(),
+            team_ids: Vec::new(),
         },
     };
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -465,8 +514,40 @@ async fn spawn_server() -> Server {
 }
 
 async fn create_fixture(server: &Server) -> LocationFixture {
+    let zones_path = format!("/api/v1/warehouses/{}/zones", server.warehouse_id);
+    let zone_body = json!({
+        "code": "ZONE-A",
+        "name": "正常存储区",
+        "zone_type": "normal"
+    });
+    let zone = request(
+        server,
+        "POST",
+        &zones_path,
+        Some(&server.warehouse_token),
+        Some("zone-create"),
+        Some(zone_body.clone()),
+    )
+    .await;
+    assert_eq!(zone.status, 200, "{zone:?}");
+    assert_eq!(zone.body["zone_type"], "normal");
+    assert_eq!(zone.body["version"], 1);
+    let zone_replay = request(
+        server,
+        "POST",
+        &zones_path,
+        Some(&server.warehouse_token),
+        Some("zone-create"),
+        Some(zone_body),
+    )
+    .await;
+    assert_eq!(zone_replay.status, 200, "{zone_replay:?}");
+    assert_eq!(zone_replay.body, zone.body);
+    let zone_id = id(&zone.body["id"]);
+    let zone_version = zone.body["version"].as_i64().unwrap();
+
     let rack_path = format!("/api/v1/warehouses/{}/racks", server.warehouse_id);
-    let rack_body = json!({ "code": "A", "name": "A 区货架" });
+    let rack_body = json!({ "zone_id": zone_id, "code": "A", "name": "A 区货架" });
     let rack = request(
         server,
         "POST",
@@ -604,6 +685,8 @@ async fn create_fixture(server: &Server) -> LocationFixture {
     assert_eq!(reel.remaining_cost_value.value(), Decimal::new(123456, 2));
 
     LocationFixture {
+        zone_id,
+        zone_version,
         rack_id,
         parent_id,
         destination_id,
@@ -643,6 +726,177 @@ fn balance_key(server: &Server, reel_id: Uuid, location_id: Uuid) -> BalanceKey 
 }
 
 #[tokio::test]
+async fn warehouse_zone_http_contract_enforces_rbac_idempotency_cas_and_audit() {
+    let server = spawn_server().await;
+    let zones_path = format!("/api/v1/warehouses/{}/zones", server.warehouse_id);
+    let create_body = json!({
+        "code": "ZONE-HTTP",
+        "name": "待检区",
+        "zone_type": "quarantine"
+    });
+    let created = request(
+        &server,
+        "POST",
+        &zones_path,
+        Some(&server.warehouse_token),
+        Some("zone-http-create"),
+        Some(create_body.clone()),
+    )
+    .await;
+    assert_eq!(created.status, 200, "{created:?}");
+    assert_eq!(created.body["code"], "ZONE-HTTP");
+    assert_eq!(created.body["zone_type"], "quarantine");
+    assert_eq!(created.body["is_active"], true);
+    let zone_id = id(&created.body["id"]);
+
+    let replay = request(
+        &server,
+        "POST",
+        &zones_path,
+        Some(&server.warehouse_token),
+        Some("zone-http-create"),
+        Some(create_body.clone()),
+    )
+    .await;
+    assert_eq!(replay.status, 200, "{replay:?}");
+    assert_eq!(replay.body, created.body);
+    let duplicate = request(
+        &server,
+        "POST",
+        &zones_path,
+        Some(&server.warehouse_token),
+        Some("zone-http-duplicate"),
+        Some(create_body),
+    )
+    .await;
+    assert_eq!(duplicate.status, 409, "{duplicate:?}");
+
+    let listed = request(
+        &server,
+        "GET",
+        &zones_path,
+        Some(&server.warehouse_token),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(listed.status, 200, "{listed:?}");
+    assert_eq!(listed.body.as_array().unwrap().len(), 1);
+    assert_eq!(listed.body[0]["id"], json!(zone_id));
+    assert!(listed.body[0]["racks"].as_array().unwrap().is_empty());
+    assert_eq!(
+        request(
+            &server,
+            "GET",
+            &zones_path,
+            Some(&server.denied_token),
+            None,
+            None
+        )
+        .await
+        .status,
+        403
+    );
+    assert_eq!(
+        request(
+            &server,
+            "POST",
+            &zones_path,
+            Some(&server.viewer_token),
+            Some("zone-viewer-denied"),
+            Some(json!({ "code": "DENIED", "name": "禁止写入", "zone_type": "normal" }))
+        )
+        .await
+        .status,
+        403
+    );
+    assert_eq!(
+        request(
+            &server,
+            "POST",
+            &zones_path,
+            Some(&server.warehouse_token),
+            None,
+            Some(json!({ "code": "NO-KEY", "name": "缺少幂等键", "zone_type": "normal" }))
+        )
+        .await
+        .status,
+        400
+    );
+
+    let zone_path = format!("{zones_path}/{zone_id}");
+    let update_body = json!({
+        "name": "质量待检区",
+        "zone_type": "quarantine",
+        "expected_version": 1
+    });
+    let updated = request(
+        &server,
+        "PATCH",
+        &zone_path,
+        Some(&server.warehouse_token),
+        Some("zone-http-update"),
+        Some(update_body.clone()),
+    )
+    .await;
+    assert_eq!(updated.status, 200, "{updated:?}");
+    assert_eq!(updated.body["name"], "质量待检区");
+    assert_eq!(updated.body["version"], 2);
+    let stale = request(
+        &server,
+        "PATCH",
+        &zone_path,
+        Some(&server.warehouse_token),
+        Some("zone-http-stale"),
+        Some(update_body),
+    )
+    .await;
+    assert_eq!(stale.status, 409, "{stale:?}");
+
+    let status_path = format!("{zone_path}/status");
+    let disabled = request(
+        &server,
+        "POST",
+        &status_path,
+        Some(&server.warehouse_token),
+        Some("zone-http-disable"),
+        Some(json!({ "is_active": false, "expected_version": 2 })),
+    )
+    .await;
+    assert_eq!(disabled.status, 200, "{disabled:?}");
+    assert_eq!(disabled.body["is_active"], false);
+    assert_eq!(disabled.body["version"], 3);
+
+    let foreign_path = format!(
+        "/api/v1/warehouses/{}/zones/{zone_id}",
+        server.other_warehouse_id
+    );
+    assert_eq!(
+        request(
+            &server,
+            "PATCH",
+            &foreign_path,
+            Some(&server.warehouse_token),
+            Some("zone-http-cross-warehouse"),
+            Some(json!({ "name": "跨仓", "zone_type": "normal", "expected_version": 3 }))
+        )
+        .await
+        .status,
+        404
+    );
+
+    let audit = server
+        .db
+        .list_audit_events(server.tenant_id, "warehouse_zone", zone_id)
+        .await
+        .unwrap();
+    assert_eq!(audit.len(), 3);
+    assert_eq!(audit[0].action, "warehouse.zone_created");
+    assert_eq!(audit[1].action, "warehouse.zone_updated");
+    assert_eq!(audit[2].action, "warehouse.zone_status_changed");
+}
+
+#[tokio::test]
 async fn rack_location_receive_http_contract_enforces_scope_rbac_and_idempotency() {
     let server = spawn_server().await;
     let fixture = create_fixture(&server).await;
@@ -662,7 +916,7 @@ async fn rack_location_receive_http_contract_enforces_scope_rbac_and_idempotency
             &rack_path,
             Some(&server.viewer_token),
             Some("viewer-write-denied"),
-            Some(json!({ "code": "DENIED", "name": "无写权限" }))
+            Some(json!({ "zone_id": fixture.zone_id, "code": "DENIED", "name": "无写权限" }))
         )
         .await
         .status,
@@ -688,7 +942,9 @@ async fn rack_location_receive_http_contract_enforces_scope_rbac_and_idempotency
             &rack_path,
             Some(&server.warehouse_token),
             None,
-            Some(json!({ "code": "MISSING-KEY", "name": "缺少幂等键" }))
+            Some(
+                json!({ "zone_id": fixture.zone_id, "code": "MISSING-KEY", "name": "缺少幂等键" })
+            )
         )
         .await
         .status,
@@ -734,7 +990,7 @@ async fn rack_location_receive_http_contract_enforces_scope_rbac_and_idempotency
         &foreign_rack_path,
         Some(&server.warehouse_token),
         Some("foreign-rack"),
-        Some(json!({ "code": "X", "name": "跨组织货架" })),
+        Some(json!({ "zone_id": new_id(), "code": "X", "name": "跨组织货架" })),
     )
     .await;
     assert_eq!(foreign_rack.status, 404, "{foreign_rack:?}");

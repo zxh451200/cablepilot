@@ -1,8 +1,9 @@
 //! 统一错误响应（RFC 9457 Problem Details 风格，规格 25.2）。
 
-use axum::http::StatusCode;
+use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
+use cablepilot_core::ai_control::AiControlError;
 use cablepilot_core::domain::invoice::InvoiceError;
 use cablepilot_core::domain::DomainError;
 use cablepilot_core::AppError;
@@ -13,6 +14,7 @@ pub struct ApiError {
     pub(crate) status: StatusCode,
     code: &'static str,
     detail: String,
+    retry_after_seconds: Option<u64>,
 }
 
 impl ApiError {
@@ -21,6 +23,7 @@ impl ApiError {
             status: StatusCode::UNAUTHORIZED,
             code: "UNAUTHORIZED",
             detail: "缺少或错误的访问令牌".into(),
+            retry_after_seconds: None,
         }
     }
 
@@ -29,6 +32,7 @@ impl ApiError {
             status: StatusCode::BAD_REQUEST,
             code: "BAD_REQUEST",
             detail: detail.into(),
+            retry_after_seconds: None,
         }
     }
 
@@ -37,6 +41,7 @@ impl ApiError {
             status: StatusCode::PAYLOAD_TOO_LARGE,
             code: "PAYLOAD_TOO_LARGE",
             detail: detail.into(),
+            retry_after_seconds: None,
         }
     }
 }
@@ -58,6 +63,7 @@ impl From<AppError> for ApiError {
                     status: StatusCode::FORBIDDEN,
                     code: "FORBIDDEN",
                     detail: detail.clone(),
+                    retry_after_seconds: None,
                 };
             }
         }
@@ -83,7 +89,17 @@ impl From<AppError> for ApiError {
                 | InvoiceError::ScopeMismatch { .. },
             ) => StatusCode::UNPROCESSABLE_ENTITY,
             AppError::Invoice(_) => StatusCode::CONFLICT,
+            AppError::AiControl(
+                AiControlError::RateLimited { .. }
+                | AiControlError::ConcurrencyLimited { .. }
+                | AiControlError::BudgetExceeded,
+            ) => StatusCode::TOO_MANY_REQUESTS,
+            AppError::AiControl(AiControlError::Unavailable) => StatusCode::SERVICE_UNAVAILABLE,
             AppError::Storage(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        };
+        let retry_after_seconds = match &e {
+            AppError::AiControl(error) => error.retry_after_seconds(),
+            _ => None,
         };
         // 数据库错误的细节只写日志，不返回给客户端。
         let detail = if status == StatusCode::INTERNAL_SERVER_ERROR {
@@ -96,6 +112,7 @@ impl From<AppError> for ApiError {
             status,
             code: e.code(),
             detail,
+            retry_after_seconds,
         }
     }
 }
@@ -110,12 +127,20 @@ impl IntoResponse for ApiError {
             "detail": self.detail,
             "code": self.code,
         });
-        (
+        let mut response = (
             self.status,
             [("content-type", "application/problem+json")],
             Json(body),
         )
-            .into_response()
+            .into_response();
+        if let Some(seconds) = self.retry_after_seconds {
+            response.headers_mut().insert(
+                header::RETRY_AFTER,
+                HeaderValue::from_str(&seconds.to_string())
+                    .expect("numeric Retry-After value is valid"),
+            );
+        }
+        response
     }
 }
 
@@ -173,5 +198,20 @@ mod tests {
 
         let invariant: ApiError = DomainError::BalanceInvariant("mismatch".into()).into();
         assert_eq!(invariant.status, StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    #[test]
+    fn ai_control_errors_keep_codes_and_retry_headers() {
+        let limited: ApiError = AppError::AiControl(AiControlError::RateLimited {
+            retry_after_seconds: 12,
+        })
+        .into();
+        assert_eq!(limited.status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(limited.code, "AI_RATE_LIMITED");
+        assert_eq!(limited.retry_after_seconds, Some(12));
+
+        let unavailable: ApiError = AppError::AiControl(AiControlError::Unavailable).into();
+        assert_eq!(unavailable.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(unavailable.retry_after_seconds, None);
     }
 }

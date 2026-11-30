@@ -18,6 +18,7 @@ pub mod purchase;
 pub mod quality;
 pub mod quotes;
 pub mod receive;
+pub mod reel_asset;
 pub mod reel_table;
 pub mod reel_trace;
 pub mod reports;

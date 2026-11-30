@@ -8,9 +8,9 @@ use crate::backend::{MobilePairingInfo, WorkspaceAccess, WorkspaceBackend, Works
 use crate::theme::{self, color};
 use crate::views::{
     ai, attachments, cut, cut_plan, finance, fulfillment, import, invoices, issue_whole, locations,
-    opening_stock, partners, printing, purchase, quality, quotes, receive, reel_trace, reports,
-    reserve, returns, sales, settings, shipments, skus, stock_policy, task_center, transfers,
-    users,
+    opening_stock, partners, printing, purchase, quality, quotes, receive, reel_asset, reel_trace,
+    reports, reserve, returns, sales, settings, shipments, skus, stock_policy, task_center,
+    transfers, users,
 };
 use cablepilot_core::domain::attachment::AttachmentSourceType;
 use cablepilot_core::domain::identity::permission;
@@ -68,6 +68,8 @@ pub enum Tab {
     Transfers,
     /// 货架、库位与同仓盘号移库。
     Locations,
+    /// 可复用盘具资产、借还与押金。
+    ReelAssets,
     /// 安全库存、补货策略、告警与采购申请草稿。
     StockPolicy,
     /// 商品资料。
@@ -114,6 +116,7 @@ impl Tab {
             Tab::Quality => "质量检查",
             Tab::Transfers => "仓库调拨",
             Tab::Locations => "库位移库",
+            Tab::ReelAssets => "盘具借还",
             Tab::StockPolicy => "安全库存",
             Tab::Skus => "商品资料",
             Tab::Partners => "客户供应商",
@@ -132,7 +135,7 @@ impl Tab {
         }
     }
 
-    pub fn all() -> [Tab; 26] {
+    pub fn all() -> [Tab; 27] {
         [
             Tab::Reels,
             Tab::Receive,
@@ -145,6 +148,7 @@ impl Tab {
             Tab::Quality,
             Tab::Transfers,
             Tab::Locations,
+            Tab::ReelAssets,
             Tab::StockPolicy,
             Tab::Skus,
             Tab::Partners,
@@ -169,6 +173,7 @@ impl Tab {
             | Tab::Trace
             | Tab::Quality
             | Tab::Locations
+            | Tab::ReelAssets
             | Tab::StockPolicy
             | Tab::Skus
             | Tab::Shipments => Some(permission::INVENTORY_VIEW),
@@ -193,6 +198,7 @@ impl Tab {
     fn data_module(self) -> &'static str {
         match self {
             Tab::Reels | Tab::Trace | Tab::Quality | Tab::Locations | Tab::StockPolicy => "reels",
+            Tab::ReelAssets => "reel_assets",
             Tab::Receive | Tab::Cut | Tab::IssueWhole | Tab::Fulfillment | Tab::CutPlan => "reels",
             Tab::Reserve => "reservations",
             Tab::Transfers => "transfers",
@@ -233,6 +239,10 @@ impl Tab {
             return (access.can(permission::SALES_MANAGE) && module_available("reservations"))
                 || (access.can(permission::INVENTORY_ADJUST) && module_available("reels"));
         }
+        if self == Tab::Receive {
+            // 收货附件只依赖入库权限；不能因为该账号无权查看盘号/库位模块而隐藏入口。
+            return access.can(permission::INVENTORY_RECEIVE);
+        }
         self.required_permission()
             .is_none_or(|required| access.can(required))
             && (self.data_module().is_empty()
@@ -255,6 +265,7 @@ impl Tab {
             Tab::Quality => IconName::ShieldCheck,
             Tab::Transfers => IconName::Package,
             Tab::Locations => IconName::HardDrive,
+            Tab::ReelAssets => IconName::Package,
             Tab::StockPolicy => IconName::ShieldCheck,
             Tab::Skus => IconName::FileText,
             Tab::Partners => IconName::Users,
@@ -305,9 +316,12 @@ pub struct Workbench {
     pub finance_aging: cablepilot_core::domain::finance::FinanceAgingReport,
     pub invoice_form: invoices::InvoicesForm,
     pub transfer_orders: Vec<TransferOrderResult>,
+    pub warehouse_zones: Vec<cablepilot_core::domain::location::WarehouseZoneTree>,
     pub warehouse_racks: Vec<cablepilot_core::domain::location::WarehouseRack>,
     pub warehouse_locations: Vec<cablepilot_core::domain::location::WarehouseLocation>,
     pub reel_location_moves: Vec<cablepilot_core::domain::location::ReelLocationMove>,
+    pub reel_asset_settings: cablepilot_core::domain::reel_asset::CompanySettings,
+    pub reel_assets: Vec<cablepilot_core::domain::reel_asset::ReelAssetState>,
     pub settle_form: finance::SettleDraft,
     pub tab: Tab,
     pub open_tabs: Vec<Tab>,
@@ -338,6 +352,7 @@ pub struct Workbench {
     pub users_form: users::UsersForm,
     pub transfers_form: transfers::TransfersForm,
     pub locations_form: locations::LocationsForm,
+    pub reel_asset_form: reel_asset::ReelAssetsForm,
     pub stock_form: stock_policy::StockPolicyForm,
     pub quality_form: quality::QualityForm,
     pub fulfillment_form: fulfillment::FulfillmentForm,
@@ -349,16 +364,21 @@ pub struct Workbench {
 }
 
 impl Workbench {
-    /// 附件面板按来源类型保留独立状态，避免订单与商品复用同一份待重试请求。
+    /// 通用附件面板按来源类型保留独立状态，避免不同业务复用同一份待重试请求。
+    /// 销售交付附件由物流签收页的专用凭证界面负责，不进入通用面板。
     pub fn attachment_panel_mut(
         &mut self,
         source_type: AttachmentSourceType,
-    ) -> &mut attachments::AttachmentPanel {
+    ) -> Option<&mut attachments::AttachmentPanel> {
         match source_type {
-            AttachmentSourceType::ProductSku => &mut self.sku_form.attachments,
-            AttachmentSourceType::SalesOrder => &mut self.sales_form.attachments,
-            AttachmentSourceType::PurchaseOrder => &mut self.purchase_form.attachments,
-            _ => unreachable!("当前附件面板仅接入商品、销售订单和采购订单"),
+            AttachmentSourceType::ProductSku => Some(&mut self.sku_form.attachments),
+            AttachmentSourceType::BusinessPartner => Some(&mut self.partner_form.attachments),
+            AttachmentSourceType::SalesQuote => Some(&mut self.quote_form.attachments),
+            AttachmentSourceType::SalesOrder => Some(&mut self.sales_form.attachments),
+            AttachmentSourceType::PurchaseOrder => Some(&mut self.purchase_form.attachments),
+            AttachmentSourceType::GoodsReceipt => Some(&mut self.purchase_form.receipt_attachments),
+            AttachmentSourceType::QualityInspection => Some(&mut self.quality_form.attachments),
+            AttachmentSourceType::SalesDelivery => None,
         }
     }
 
@@ -396,9 +416,12 @@ impl Workbench {
             finance_aging: data.finance_aging,
             invoice_form: invoices::InvoicesForm::default(),
             transfer_orders: data.transfer_orders,
+            warehouse_zones: data.warehouse_zones,
             warehouse_racks: data.warehouse_racks,
             warehouse_locations: data.warehouse_locations,
             reel_location_moves: data.reel_location_moves,
+            reel_asset_settings: data.reel_asset_settings,
+            reel_assets: data.reel_assets,
             settle_form: finance::SettleDraft::default(),
             tab: initial_tab,
             open_tabs: vec![initial_tab],
@@ -427,6 +450,7 @@ impl Workbench {
             users_form: users::UsersForm::default(),
             transfers_form: transfers::TransfersForm::default(),
             locations_form: locations::LocationsForm::default(),
+            reel_asset_form: reel_asset::ReelAssetsForm::default(),
             stock_form: stock_policy::StockPolicyForm::default(),
             quality_form: quality::QualityForm::default(),
             fulfillment_form: fulfillment::FulfillmentForm::default(),
@@ -440,6 +464,10 @@ impl Workbench {
 
     /// 重新加载基础数据（企业、仓库、商品、盘号）。
     pub fn refresh(&mut self) {
+        if self.reel_asset_form.unknown_write.is_some() {
+            self.set_error("请先重试结果未知的盘具写请求，再刷新数据");
+            return;
+        }
         let backend = self.backend.clone();
         let result = self.runtime.block_on(backend.load());
         match result {
@@ -461,9 +489,13 @@ impl Workbench {
                 self.finance_payments = data.finance_payments;
                 self.finance_aging = data.finance_aging;
                 self.transfer_orders = data.transfer_orders;
+                self.warehouse_zones = data.warehouse_zones;
                 self.warehouse_racks = data.warehouse_racks;
                 self.warehouse_locations = data.warehouse_locations;
                 self.reel_location_moves = data.reel_location_moves;
+                self.reel_asset_settings = data.reel_asset_settings;
+                self.reel_assets = data.reel_assets;
+                self.reel_asset_form.invalidate(&self.reel_assets);
                 self.access = data.access.clone();
                 self.invoice_form.invalidate();
                 self.printing_form.invalidate();
@@ -517,6 +549,7 @@ impl Workbench {
         self.sku_form.ensure(window, cx);
         self.transfers_form.ensure(window, cx);
         self.locations_form.ensure(window, cx);
+        self.reel_asset_form.ensure(window, cx);
         self.stock_form.ensure(window, cx);
         self.quality_form.ensure(window, cx);
         self.fulfillment_form.ensure(window, cx);
@@ -577,6 +610,7 @@ pub fn render(
             Tab::Quality => quality::render(app, window, cx),
             Tab::Transfers => transfers::render(app, window, cx),
             Tab::Locations => locations::render(app, window, cx),
+            Tab::ReelAssets => reel_asset::render(app, window, cx),
             Tab::StockPolicy => stock_policy::render(app, window, cx),
             Tab::Skus => skus::render(app, window, cx),
             Tab::Partners => partners::render(app, window, cx),
@@ -612,6 +646,7 @@ pub fn render(
                 Tab::Quality,
                 Tab::Transfers,
                 Tab::Locations,
+                Tab::ReelAssets,
                 Tab::StockPolicy,
             ],
             current,
@@ -925,6 +960,7 @@ fn sidebar_group<const N: usize>(
 ) -> AnyElement {
     let items: Vec<_> = tabs
         .into_iter()
+        .filter(|tab| tab.is_available(access))
         .map(|tab| sidebar_item(tab, current, access, collapsed, view))
         .collect();
     div()
@@ -1165,6 +1201,7 @@ mod tests {
             display_name: "库位查看员".into(),
             permissions: vec![permission::INVENTORY_VIEW.into()],
             unavailable_modules: Vec::new(),
+            reel_asset_amounts_redacted: false,
         };
         assert!(Tab::Locations.is_available(&access));
         assert_eq!(Tab::Locations.label(), "库位移库");
@@ -1177,11 +1214,31 @@ mod tests {
     }
 
     #[test]
+    fn reel_assets_tab_requires_inventory_view_and_enabled_module() {
+        let access = WorkspaceAccess {
+            display_name: "盘具查看员".into(),
+            permissions: vec![permission::INVENTORY_VIEW.into()],
+            unavailable_modules: Vec::new(),
+            reel_asset_amounts_redacted: false,
+        };
+        assert!(Tab::ReelAssets.is_available(&access));
+        assert_eq!(Tab::ReelAssets.label(), "盘具借还");
+        assert_eq!(Tab::ReelAssets.data_module(), "reel_assets");
+        let mut disabled = access.clone();
+        disabled.unavailable_modules.push("reel_assets".into());
+        assert!(!Tab::ReelAssets.is_available(&disabled));
+        let mut no_permission = access;
+        no_permission.permissions.clear();
+        assert!(!Tab::ReelAssets.is_available(&no_permission));
+    }
+
+    #[test]
     fn stock_policy_tab_requires_inventory_view_and_reels_module() {
         let access = WorkspaceAccess {
             display_name: "安全库存查看员".into(),
             permissions: vec![permission::INVENTORY_VIEW.into()],
             unavailable_modules: Vec::new(),
+            reel_asset_amounts_redacted: false,
         };
         assert!(Tab::StockPolicy.is_available(&access));
         assert_eq!(Tab::StockPolicy.label(), "安全库存");
@@ -1199,6 +1256,7 @@ mod tests {
             display_name: "财务查看员".into(),
             permissions: vec![permission::FINANCE_VIEW.into()],
             unavailable_modules: Vec::new(),
+            reel_asset_amounts_redacted: false,
         };
         assert!(Tab::Invoices.is_available(&access));
         assert_eq!(Tab::Invoices.label(), "开票管理");
@@ -1218,6 +1276,7 @@ mod tests {
             display_name: "仓管员".into(),
             permissions: vec![permission::PRINT_DOCUMENT.into()],
             unavailable_modules: vec!["sales".into(), "purchase".into()],
+            reel_asset_amounts_redacted: false,
         };
         assert!(Tab::Printing.is_available(&access));
     }

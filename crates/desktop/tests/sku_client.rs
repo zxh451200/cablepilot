@@ -57,6 +57,7 @@ async fn business_backend() -> BusinessBackend {
             display_name: "引导管理员".into(),
             permissions: permission::ALL.iter().map(|p| p.to_string()).collect(),
             authorization: cablepilot_core::domain::identity::AuthorizationPolicy::unrestricted(),
+            team_ids: Vec::new(),
         },
     };
     let database: Arc<dyn cablepilot_core::repository::Database> = db.clone();

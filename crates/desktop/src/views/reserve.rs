@@ -1680,11 +1680,13 @@ mod tests {
             display_name: "销售".into(),
             permissions: vec![permission::SALES_MANAGE.into()],
             unavailable_modules: Vec::new(),
+            reel_asset_amounts_redacted: false,
         };
         let admin = WorkspaceAccess {
             display_name: "管理员".into(),
             permissions: vec![permission::ADMIN_MANAGE.into()],
             unavailable_modules: Vec::new(),
+            reel_asset_amounts_redacted: false,
         };
         assert!(!can_manage_legacy(&sales));
         assert!(can_manage_legacy(&admin));

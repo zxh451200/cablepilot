@@ -12,6 +12,7 @@ pub type ReelId = Uuid;
 pub type UserId = Uuid;
 pub type PartnerId = Uuid;
 pub type RoleId = Uuid;
+pub type TeamId = Uuid;
 pub type DocumentId = Uuid;
 
 /// 生成新的时间有序 ID。

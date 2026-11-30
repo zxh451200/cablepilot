@@ -22,6 +22,7 @@ async fn failed_second_batch_can_retry_without_duplicate_skus() {
             .map(|value| value.to_string())
             .collect(),
         authorization: AuthorizationPolicy::unrestricted(),
+        team_ids: Vec::new(),
     };
     let service = ImportService::new(db.clone());
     let mut csv = String::from("商品编码,商品名称,盘号管理\n");

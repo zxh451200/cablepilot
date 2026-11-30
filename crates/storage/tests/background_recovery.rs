@@ -35,6 +35,7 @@ async fn fixture() -> (
             .map(|value| value.to_string())
             .collect(),
         authorization: AuthorizationPolicy::unrestricted(),
+        team_ids: Vec::new(),
     };
     (db, actor, company.organization_id, directory)
 }
@@ -174,6 +175,7 @@ async fn expired_background_job_is_recovered_and_executed_once() {
             .map(|value| value.to_string())
             .collect(),
         authorization: AuthorizationPolicy::unrestricted(),
+        team_ids: Vec::new(),
     };
     let service = BackgroundService::new(db.clone());
     let job = service

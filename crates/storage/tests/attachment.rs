@@ -50,6 +50,7 @@ async fn attachment_commit_failure_rolls_back_database_and_leaves_only_unreachab
             display_name: "提交失败测试".into(),
             permissions: vec![permission::SKU_MANAGE.into()],
             authorization: AuthorizationPolicy::unrestricted(),
+            team_ids: Vec::new(),
         },
         content: b"%PDF-1.7\ncommit failure".to_vec(),
     };

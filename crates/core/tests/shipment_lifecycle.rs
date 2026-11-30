@@ -90,6 +90,8 @@ async fn fixture() -> Fixture {
         document_no: "SO-SHIP-SERVICE".into(),
         customer_id: customer.id,
         warehouse_id: warehouse.id,
+        owner_user_id: None,
+        team_id: None,
         document_date: "2026-11-25".into(),
         status: SalesOrderStatus::Delivered,
         approval_status: cablepilot_core::domain::sales::ApprovalStatus::Approved,

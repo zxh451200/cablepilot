@@ -98,6 +98,7 @@ fn app_state(
             display_name: "附件测试管理员".into(),
             permissions: permission::ALL.iter().map(|p| p.to_string()).collect(),
             authorization: AuthorizationPolicy::unrestricted(),
+            team_ids: Vec::new(),
         },
     }
 }

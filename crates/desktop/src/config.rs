@@ -155,6 +155,124 @@ fn default_backup_directory() -> PathBuf {
     data_dir().join("backups")
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UpdateChannel {
+    #[default]
+    Stable,
+    Beta,
+}
+
+impl UpdateChannel {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Stable => "稳定版",
+            Self::Beta => "测试版",
+        }
+    }
+
+    pub(crate) fn as_updater(self) -> cablepilot_updater::Channel {
+        match self {
+            Self::Stable => cablepilot_updater::Channel::Stable,
+            Self::Beta => cablepilot_updater::Channel::Beta,
+        }
+    }
+}
+
+/// 更新源只保存公开端点、渠道和调用者固定的签名身份；不保存令牌、证书或私钥。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UpdateConfig {
+    pub manifest_url: String,
+    pub channel: UpdateChannel,
+    pub publisher: String,
+    pub certificate_sha256: String,
+    pub install_dir: Option<PathBuf>,
+    pub auto_check: bool,
+}
+
+impl Default for UpdateConfig {
+    fn default() -> Self {
+        Self {
+            manifest_url: String::new(),
+            channel: UpdateChannel::Stable,
+            publisher: String::new(),
+            certificate_sha256: String::new(),
+            install_dir: None,
+            auto_check: false,
+        }
+    }
+}
+
+impl UpdateConfig {
+    pub fn sanitized(mut self) -> Self {
+        self.manifest_url = self.manifest_url.trim().to_string();
+        self.publisher = self.publisher.trim().to_string();
+        self.certificate_sha256 = self.certificate_sha256.trim().to_ascii_lowercase();
+        self
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if !self.manifest_url.trim().is_empty() {
+            validate_https_url(&self.manifest_url)?;
+        }
+        let has_publisher = !self.publisher.trim().is_empty();
+        let has_fingerprint = !self.certificate_sha256.trim().is_empty();
+        if has_publisher || has_fingerprint || !self.manifest_url.trim().is_empty() {
+            let signature = cablepilot_updater::SignatureExpectation {
+                publisher: self.publisher.trim().to_string(),
+                certificate_sha256: self.certificate_sha256.trim().to_string(),
+            };
+            cablepilot_updater::validate_signature_expectation(&signature).map_err(|error| {
+                if !has_publisher {
+                    "请填写签名发布者主题".to_string()
+                } else if !has_fingerprint {
+                    "请填写签名证书 SHA-256".to_string()
+                } else {
+                    format!("签名固定信息无效：{error}")
+                }
+            })?;
+        }
+        if let Some(directory) = &self.install_dir {
+            if directory.as_os_str().is_empty() || !directory.is_absolute() {
+                return Err("安装目录必须是绝对路径".to_string());
+            }
+        }
+        Ok(())
+    }
+
+    pub fn validate_for_check(&self) -> Result<(), String> {
+        self.validate()?;
+        if self.manifest_url.trim().is_empty() {
+            return Err("尚未配置 HTTPS 更新清单地址".to_string());
+        }
+        Ok(())
+    }
+
+    pub fn trusted_signature(&self) -> Result<cablepilot_updater::SignatureExpectation, String> {
+        self.validate_for_check()?;
+        Ok(cablepilot_updater::SignatureExpectation {
+            publisher: self.publisher.trim().to_string(),
+            certificate_sha256: self.certificate_sha256.trim().to_string(),
+        })
+    }
+}
+
+/// 所有请求与重定向都只能使用无凭据的 HTTPS URL。
+pub(crate) fn validate_https_url(value: &str) -> Result<reqwest::Url, String> {
+    let url = reqwest::Url::parse(value.trim()).map_err(|_| "更新地址不是有效 URL".to_string())?;
+    if url.scheme() != "https" {
+        return Err("更新地址和重定向必须使用 HTTPS".to_string());
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("更新地址不能包含账号或密码".to_string());
+    }
+    if url.host_str().is_none_or(|host| host.trim().is_empty()) {
+        return Err("更新地址缺少有效主机名".to_string());
+    }
+    Ok(url)
+}
+
 #[derive(Serialize, Deserialize)]
 struct StoredLocalConfig {
     mode: DeploymentMode,
@@ -167,6 +285,9 @@ struct StoredLocalConfig {
     /// 旧 setup.json 没有这个字段时启用默认的每日自动备份。
     #[serde(default)]
     auto_backup: AutoBackupConfig,
+    /// 公开更新配置；老配置没有更新源时保持为空。
+    #[serde(default)]
+    update: UpdateConfig,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -199,6 +320,7 @@ impl TryFrom<&LocalConfig> for StoredLocalConfig {
             solo_database: config.solo_database.clone(),
             solo_operator: config.solo_operator,
             auto_backup: AutoBackupConfig::default(),
+            update: UpdateConfig::default(),
         })
     }
 }
@@ -297,6 +419,7 @@ pub fn save(config: &LocalConfig) -> std::io::Result<()> {
     let mut stored = StoredLocalConfig::try_from(config).map_err(std::io::Error::other)?;
     // LocalConfig 不持有备份偏好；其他模块保存连接或恢复位置时不能把用户设置重置。
     stored.auto_backup = existing_auto_backup_config();
+    stored.update = existing_update_config();
     save_stored(&stored)
 }
 
@@ -336,6 +459,38 @@ fn existing_auto_backup_config() -> AutoBackupConfig {
         .ok()
         .and_then(|text| serde_json::from_str::<StoredLocalConfig>(&text).ok())
         .map(|stored| stored.auto_backup)
+        .unwrap_or_default()
+}
+
+pub fn update_config() -> UpdateConfig {
+    existing_update_config()
+}
+
+/// 只更新公开更新配置，保留企业 DPAPI 令牌、数据库位置和备份偏好。
+pub fn set_update_config(update: UpdateConfig) -> std::io::Result<()> {
+    update.validate().map_err(std::io::Error::other)?;
+    let path = config_path();
+    let text = std::fs::read_to_string(&path).map_err(|error| {
+        std::io::Error::new(
+            error.kind(),
+            format!("读取本机配置失败：{}（{}）", path.display(), error),
+        )
+    })?;
+    let mut stored: StoredLocalConfig = serde_json::from_str(&text).map_err(|error| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("解析本机配置失败：{error}"),
+        )
+    })?;
+    stored.update = update.sanitized();
+    save_stored(&stored)
+}
+
+fn existing_update_config() -> UpdateConfig {
+    std::fs::read_to_string(config_path())
+        .ok()
+        .and_then(|text| serde_json::from_str::<StoredLocalConfig>(&text).ok())
+        .map(|stored| stored.update)
         .unwrap_or_default()
 }
 
@@ -521,12 +676,82 @@ mod tests {
     }
 
     #[test]
-    fn legacy_config_gets_default_auto_backup() {
+    fn legacy_config_gets_default_auto_backup_and_no_update_endpoint() {
         let stored: StoredLocalConfig = serde_json::from_str(r#"{"mode":"solo"}"#).unwrap();
         assert!(stored.auto_backup.enabled);
         assert_eq!(stored.auto_backup.frequency, BackupFrequency::Daily);
         assert_eq!(stored.auto_backup.retention, 14);
         assert_eq!(stored.auto_backup.directory, data_dir().join("backups"));
+        assert!(stored.update.manifest_url.is_empty());
+        assert!(!stored.update.auto_check);
+        assert_eq!(stored.update.channel, UpdateChannel::Stable);
+    }
+
+    #[test]
+    fn update_config_validates_endpoint_and_caller_pinned_signer() {
+        let mut update = UpdateConfig {
+            manifest_url: "https://updates.example.com/releases/update.json".into(),
+            channel: UpdateChannel::Beta,
+            publisher: "CN=CablePilot Release, O=Example".into(),
+            certificate_sha256: "AB".repeat(32),
+            install_dir: Some(std::env::temp_dir().join("CablePilot")),
+            auto_check: true,
+        }
+        .sanitized();
+        update.validate().unwrap();
+        update.validate_for_check().unwrap();
+        assert_eq!(update.certificate_sha256, "ab".repeat(32));
+        assert_eq!(
+            update.trusted_signature().unwrap().publisher,
+            update.publisher
+        );
+
+        for url in [
+            "http://updates.example.com/update.json",
+            "https://user:secret@updates.example.com/update.json",
+            "https://user@updates.example.com/update.json",
+            "https:///update.json",
+            "not-a-url",
+        ] {
+            update.manifest_url = url.into();
+            assert!(update.validate().is_err(), "accepted {url}");
+        }
+
+        update.manifest_url = "https://updates.example.com/update.json".into();
+        update.publisher.clear();
+        assert!(update.validate().is_err());
+        update.publisher = "CN=CablePilot Release".into();
+        update.certificate_sha256 = "ab".repeat(31);
+        assert!(update.validate().is_err());
+        update.certificate_sha256 = "ab".repeat(32);
+        update.install_dir = Some(PathBuf::from("relative/path"));
+        assert!(update.validate().is_err());
+    }
+
+    #[test]
+    fn update_settings_round_trip_without_credentials_or_certificate_blobs() {
+        let update = UpdateConfig {
+            manifest_url: "https://updates.example.com/update.json".into(),
+            channel: UpdateChannel::Beta,
+            publisher: "CN=CablePilot Release".into(),
+            certificate_sha256: "cd".repeat(32),
+            install_dir: None,
+            auto_check: true,
+        };
+        let stored = StoredLocalConfig {
+            mode: DeploymentMode::Solo,
+            business: None,
+            solo_database: None,
+            solo_operator: SoloOperator::default(),
+            auto_backup: AutoBackupConfig::default(),
+            update: update.clone(),
+        };
+        let json = serde_json::to_string(&stored).unwrap();
+        assert!(!json.contains("api_token"));
+        assert!(!json.contains("private_key"));
+        let loaded: StoredLocalConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(loaded.update, update);
+        assert!(loaded.auto_backup.enabled);
     }
 
     #[test]
@@ -553,6 +778,7 @@ mod tests {
             solo_database: None,
             solo_operator: SoloOperator::default(),
             auto_backup: settings.clone(),
+            update: UpdateConfig::default(),
         };
         let loaded: StoredLocalConfig =
             serde_json::from_str(&serde_json::to_string(&stored).unwrap()).unwrap();

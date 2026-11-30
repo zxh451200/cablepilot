@@ -62,6 +62,31 @@ impl SalesService {
         lines: Vec<NewSalesOrderLine>,
         note: Option<String>,
     ) -> Result<(SalesOrder, Vec<SalesOrderLine>), AppError> {
+        self.create_order_with_actor(
+            tenant_id,
+            organization_id,
+            customer_id,
+            warehouse_id,
+            lines,
+            note,
+            None,
+            None,
+        )
+        .await
+    }
+
+    /// 建销售订单并由认证用户承担负责人；可选团队在存储事务内校验。
+    pub async fn create_order_with_actor(
+        &self,
+        tenant_id: TenantId,
+        organization_id: crate::domain::ids::OrganizationId,
+        customer_id: crate::domain::ids::PartnerId,
+        warehouse_id: crate::domain::ids::WarehouseId,
+        lines: Vec<NewSalesOrderLine>,
+        note: Option<String>,
+        owner_user_id: Option<UserId>,
+        team_id: Option<crate::domain::ids::TeamId>,
+    ) -> Result<(SalesOrder, Vec<SalesOrderLine>), AppError> {
         if lines.is_empty() {
             return Err(AppError::Validation("销售订单至少要有一行".into()));
         }
@@ -100,6 +125,8 @@ impl SalesService {
             document_no,
             customer_id,
             warehouse_id,
+            owner_user_id,
+            team_id,
             document_date: OffsetDateTime::now_utc().date().to_string(),
             status: SalesOrderStatus::Draft,
             approval_status: if needs_approval {
@@ -198,6 +225,8 @@ impl SalesService {
             document_no,
             customer_id: quote.customer_id,
             warehouse_id: quote.warehouse_id,
+            owner_user_id: quote.owner_user_id,
+            team_id: quote.team_id,
             document_date: OffsetDateTime::now_utc().date().to_string(),
             status: SalesOrderStatus::Draft,
             approval_status: if customer.credit_limit.value() > Decimal::ZERO {
@@ -2523,6 +2552,8 @@ mod tests {
             document_no: "QT-SERVICE-TEST".into(),
             customer_id: new_id(),
             warehouse_id: new_id(),
+            owner_user_id: None,
+            team_id: None,
             document_date: "2026-01-01".into(),
             valid_until: valid_until.map(str::to_string),
             status,

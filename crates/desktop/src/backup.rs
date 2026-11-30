@@ -656,7 +656,7 @@ fn copy_attachment_contents(
             return Err(format!(
                 "读取附件对象目录失败：{}：{error}",
                 source.display()
-            ))
+            ));
         }
     }
     for key in keys {

@@ -4,7 +4,8 @@ use super::{d, Database};
 use cablepilot_core::domain::ids::{new_id, OrganizationId};
 use cablepilot_core::domain::inventory::{BalanceKey, MovementKind};
 use cablepilot_core::domain::location::{
-    ReelLocationMove, ReelLocationMoveStatus, WarehouseLocation, WarehouseLocationId, WarehouseRack,
+    ReelLocationMove, ReelLocationMoveStatus, WarehouseLocation, WarehouseLocationId,
+    WarehouseRack, WarehouseZoneType,
 };
 use cablepilot_core::domain::master::{Company, Warehouse};
 use cablepilot_core::domain::quantity::Money;
@@ -13,7 +14,8 @@ use cablepilot_core::repository::ReelEvent;
 use cablepilot_core::services::inventory::ReceiveReelCommand;
 use cablepilot_core::services::location::{
     CreateReelLocationMoveCommand, CreateWarehouseLocationCommand, CreateWarehouseRackCommand,
-    PostReelLocationMoveCommand,
+    CreateWarehouseZoneCommand, PostReelLocationMoveCommand, SetWarehouseZoneStatusCommand,
+    UpdateWarehouseZoneCommand,
 };
 use cablepilot_core::services::{InventoryService, SetupService};
 use cablepilot_core::AppError;
@@ -30,6 +32,8 @@ struct Context {
     warehouse_id: Uuid,
     other_warehouse_id: Uuid,
     sku_id: Uuid,
+    zone_id: Uuid,
+    foreign_zone_id: Uuid,
     rack_id: Uuid,
     source_id: WarehouseLocationId,
     destination_id: WarehouseLocationId,
@@ -64,6 +68,28 @@ async fn create_location(
         .unwrap()
 }
 
+async fn create_zone(
+    inventory: &InventoryService,
+    tenant_id: Uuid,
+    organization_id: OrganizationId,
+    warehouse_id: Uuid,
+    code: &str,
+) -> cablepilot_core::domain::location::WarehouseZone {
+    inventory
+        .create_warehouse_zone(CreateWarehouseZoneCommand {
+            tenant_id,
+            organization_id,
+            warehouse_id,
+            code: code.into(),
+            name: format!("{code} 区域"),
+            zone_type: WarehouseZoneType::Normal,
+            idempotency_key: format!("zone-{code}-{}", Uuid::now_v7()),
+            actor_user_id: None,
+        })
+        .await
+        .unwrap()
+}
+
 async fn context(db: Arc<dyn Database>) -> Context {
     let setup = SetupService::new(db.clone());
     let inventory = InventoryService::new(db.clone());
@@ -83,11 +109,20 @@ async fn context(db: Arc<dyn Database>) -> Context {
         .create_sku(company.tenant_id, "LOCATION-SKU", "库位测试电缆", true)
         .await
         .unwrap();
+    let zone = create_zone(
+        &inventory,
+        company.tenant_id,
+        company.organization_id,
+        warehouse.id,
+        "ZONE-A",
+    )
+    .await;
     let rack = inventory
         .create_warehouse_rack(CreateWarehouseRackCommand {
             tenant_id: company.tenant_id,
             organization_id: company.organization_id,
             warehouse_id: warehouse.id,
+            zone_id: zone.id,
             code: "RACK-A".into(),
             name: "A 货架".into(),
             idempotency_key: "rack-a".into(),
@@ -125,11 +160,20 @@ async fn context(db: Arc<dyn Database>) -> Context {
         "A-02",
     )
     .await;
+    let foreign_zone = create_zone(
+        &inventory,
+        company.tenant_id,
+        company.organization_id,
+        other_warehouse.id,
+        "ZONE-B",
+    )
+    .await;
     let foreign_rack = inventory
         .create_warehouse_rack(CreateWarehouseRackCommand {
             tenant_id: company.tenant_id,
             organization_id: company.organization_id,
             warehouse_id: other_warehouse.id,
+            zone_id: foreign_zone.id,
             code: "RACK-B".into(),
             name: "B 货架".into(),
             idempotency_key: "rack-b".into(),
@@ -155,6 +199,8 @@ async fn context(db: Arc<dyn Database>) -> Context {
         warehouse_id: warehouse.id,
         other_warehouse_id: other_warehouse.id,
         sku_id: sku.id,
+        zone_id: zone.id,
+        foreign_zone_id: foreign_zone.id,
         rack_id: rack.id,
         source_id: source.id,
         destination_id: destination.id,
@@ -282,12 +328,21 @@ async fn foreign_tenant_location(ctx: &Context) -> WarehouseLocation {
     tx.insert_company(&company).await.unwrap();
     tx.insert_warehouse(&warehouse).await.unwrap();
     tx.commit().await.unwrap();
+    let zone = create_zone(
+        &ctx.inventory,
+        company.tenant_id,
+        company.organization_id,
+        warehouse.id,
+        "ZONE-FOREIGN",
+    )
+    .await;
     let rack = ctx
         .inventory
         .create_warehouse_rack(CreateWarehouseRackCommand {
             tenant_id: company.tenant_id,
             organization_id: company.organization_id,
             warehouse_id: warehouse.id,
+            zone_id: zone.id,
             code: "RACK-FOREIGN".into(),
             name: "跨租户货架".into(),
             idempotency_key: format!("rack-foreign-{}", Uuid::now_v7()),
@@ -386,6 +441,244 @@ pub async fn reel_event_location_scope_contract(db: Arc<dyn Database>) {
     let ctx = context(db).await;
     let reel = receive(&ctx, "LOCATION-EVENT-SCOPE").await;
     reel_event_location_scope_regression(&ctx, &reel).await;
+}
+
+/// 区域编码、树查询、幂等/CAS、停用守卫和货架/库位区域一致性契约。
+pub async fn warehouse_zone_storage_contract(db: Arc<dyn Database>) {
+    let ctx = context(db).await;
+
+    let zones = ctx
+        .db
+        .list_warehouse_zones(ctx.tenant_id, ctx.organization_id, ctx.warehouse_id)
+        .await
+        .unwrap();
+    assert_eq!(zones.len(), 1);
+    assert_eq!(zones[0].id, ctx.zone_id);
+    assert!(ctx
+        .db
+        .list_warehouse_zones(ctx.tenant_id, new_id(), ctx.warehouse_id)
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(ctx
+        .db
+        .list_warehouse_zones(ctx.tenant_id, ctx.organization_id, ctx.other_warehouse_id)
+        .await
+        .unwrap()
+        .iter()
+        .all(|zone| zone.id == ctx.foreign_zone_id));
+
+    let duplicate = ctx
+        .inventory
+        .create_warehouse_zone(CreateWarehouseZoneCommand {
+            tenant_id: ctx.tenant_id,
+            organization_id: ctx.organization_id,
+            warehouse_id: ctx.warehouse_id,
+            code: "ZONE-A".into(),
+            name: "重复区域".into(),
+            zone_type: WarehouseZoneType::Returns,
+            idempotency_key: "zone-duplicate".into(),
+            actor_user_id: None,
+        })
+        .await;
+    assert!(
+        matches!(duplicate, Err(AppError::Conflict(_))),
+        "{duplicate:?}"
+    );
+
+    let create = CreateWarehouseZoneCommand {
+        tenant_id: ctx.tenant_id,
+        organization_id: ctx.organization_id,
+        warehouse_id: ctx.warehouse_id,
+        code: "ZONE-STAGING".into(),
+        name: "暂存区".into(),
+        zone_type: WarehouseZoneType::Staging,
+        idempotency_key: "zone-staging-create".into(),
+        actor_user_id: None,
+    };
+    let staging = ctx
+        .inventory
+        .create_warehouse_zone(create.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        ctx.inventory.create_warehouse_zone(create).await.unwrap(),
+        staging
+    );
+
+    let updated = ctx
+        .inventory
+        .update_warehouse_zone(UpdateWarehouseZoneCommand {
+            tenant_id: ctx.tenant_id,
+            organization_id: ctx.organization_id,
+            warehouse_id: ctx.warehouse_id,
+            zone_id: staging.id,
+            name: "收货暂存区".into(),
+            zone_type: WarehouseZoneType::Staging,
+            expected_version: staging.version,
+            idempotency_key: "zone-staging-update".into(),
+            actor_user_id: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(updated.version, staging.version + 1);
+    assert_eq!(updated.name, "收货暂存区");
+    let stale = ctx
+        .inventory
+        .update_warehouse_zone(UpdateWarehouseZoneCommand {
+            tenant_id: ctx.tenant_id,
+            organization_id: ctx.organization_id,
+            warehouse_id: ctx.warehouse_id,
+            zone_id: staging.id,
+            name: "过期更新".into(),
+            zone_type: WarehouseZoneType::Normal,
+            expected_version: staging.version,
+            idempotency_key: "zone-staging-stale".into(),
+            actor_user_id: None,
+        })
+        .await;
+    assert!(matches!(stale, Err(AppError::Conflict(_))), "{stale:?}");
+
+    let disabled = ctx
+        .inventory
+        .set_warehouse_zone_status(SetWarehouseZoneStatusCommand {
+            tenant_id: ctx.tenant_id,
+            organization_id: ctx.organization_id,
+            warehouse_id: ctx.warehouse_id,
+            zone_id: staging.id,
+            is_active: false,
+            expected_version: updated.version,
+            idempotency_key: "zone-staging-disable".into(),
+            actor_user_id: None,
+        })
+        .await
+        .unwrap();
+    assert!(!disabled.is_active);
+    assert_eq!(disabled.version, updated.version + 1);
+    let reactivated = ctx
+        .inventory
+        .set_warehouse_zone_status(SetWarehouseZoneStatusCommand {
+            tenant_id: ctx.tenant_id,
+            organization_id: ctx.organization_id,
+            warehouse_id: ctx.warehouse_id,
+            zone_id: staging.id,
+            is_active: true,
+            expected_version: disabled.version,
+            idempotency_key: "zone-staging-enable".into(),
+            actor_user_id: None,
+        })
+        .await
+        .unwrap();
+    assert!(reactivated.is_active);
+
+    let trees = ctx
+        .inventory
+        .list_warehouse_zone_trees(ctx.tenant_id, ctx.organization_id, ctx.warehouse_id)
+        .await
+        .unwrap();
+    assert_eq!(trees.len(), 2);
+    let main_tree = trees
+        .iter()
+        .find(|tree| tree.zone.id == ctx.zone_id)
+        .unwrap();
+    assert_eq!(main_tree.racks.len(), 1);
+    assert_eq!(main_tree.racks[0].locations.len(), 3);
+    assert!(trees
+        .iter()
+        .find(|tree| tree.zone.id == staging.id)
+        .unwrap()
+        .racks
+        .is_empty());
+
+    let cross_warehouse = ctx
+        .inventory
+        .create_warehouse_rack(CreateWarehouseRackCommand {
+            tenant_id: ctx.tenant_id,
+            organization_id: ctx.organization_id,
+            warehouse_id: ctx.other_warehouse_id,
+            zone_id: ctx.zone_id,
+            code: "CROSS-ZONE".into(),
+            name: "跨仓货架".into(),
+            idempotency_key: "rack-cross-zone".into(),
+            actor_user_id: None,
+        })
+        .await;
+    assert!(cross_warehouse.is_err());
+
+    let stored_rack = ctx
+        .db
+        .list_warehouse_racks(ctx.tenant_id, ctx.organization_id, ctx.warehouse_id)
+        .await
+        .unwrap()
+        .remove(0);
+    let mut mismatched = WarehouseLocation::new(
+        ctx.tenant_id,
+        ctx.organization_id,
+        ctx.warehouse_id,
+        &stored_rack,
+        "ZONE-MISMATCH",
+    )
+    .unwrap();
+    mismatched.zone_id = Some(staging.id);
+    let mut tx = ctx.db.begin().await.unwrap();
+    assert!(tx.insert_warehouse_location(&mismatched).await.is_err());
+    tx.commit().await.unwrap();
+
+    let reel = receive(&ctx, "ZONE-ASSIGNED").await;
+    let disable_assigned = ctx
+        .inventory
+        .set_warehouse_zone_status(SetWarehouseZoneStatusCommand {
+            tenant_id: ctx.tenant_id,
+            organization_id: ctx.organization_id,
+            warehouse_id: ctx.warehouse_id,
+            zone_id: ctx.zone_id,
+            is_active: false,
+            expected_version: zones[0].version,
+            idempotency_key: "zone-assigned-disable".into(),
+            actor_user_id: None,
+        })
+        .await;
+    assert!(
+        matches!(disable_assigned, Err(AppError::Conflict(_))),
+        "{disable_assigned:?}"
+    );
+    assert_eq!(reel.location_id, Some(ctx.source_id));
+
+    let audit = ctx
+        .db
+        .list_audit_events(ctx.tenant_id, "warehouse_zone", staging.id)
+        .await
+        .unwrap();
+    assert!(audit
+        .iter()
+        .any(|event| event.action == "warehouse.zone_created"));
+    assert!(audit
+        .iter()
+        .any(|event| event.action == "warehouse.zone_updated"));
+    assert!(audit
+        .iter()
+        .any(|event| event.action == "warehouse.zone_status_changed"));
+
+    // 旧数据构造与读取仍允许 NULL；新写入路径则强制区域。
+    let legacy_rack = WarehouseRack::new(
+        ctx.tenant_id,
+        ctx.organization_id,
+        ctx.warehouse_id,
+        "LEGACY-ZONE",
+    )
+    .unwrap();
+    let legacy_location = WarehouseLocation::new(
+        ctx.tenant_id,
+        ctx.organization_id,
+        ctx.warehouse_id,
+        &legacy_rack,
+        "LEGACY-ZONE-01",
+    )
+    .unwrap();
+    assert_eq!(legacy_rack.zone_id, None);
+    assert_eq!(legacy_location.zone_id, None);
+    legacy_location.validate_rack(&legacy_rack).unwrap();
+    legacy_location.ensure_zone_active(None).unwrap();
 }
 
 /// 货架/库位隔离、带库位入库、移库守恒、CAS 与失败回滚。

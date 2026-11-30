@@ -313,6 +313,7 @@ async fn spawn_server() -> TestServer {
             display_name: "管理员".into(),
             permissions: permission::ALL.iter().map(|p| p.to_string()).collect(),
             authorization: AuthorizationPolicy::unrestricted(),
+            team_ids: Vec::new(),
         },
     };
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1822,8 +1823,12 @@ async fn insert_http_receivable(
 #[tokio::test]
 async fn finance_http_allocates_across_documents_replays_and_reports_historical_aging() {
     let server = spawn_server().await;
-    let first = insert_http_receivable(&server, "AR-HTTP-001", 100_000_000, "2025-01-01").await;
-    let second = insert_http_receivable(&server, "AR-HTTP-002", 200_000_000, "2025-02-01").await;
+    let as_of = time::OffsetDateTime::now_utc().date();
+    let first_due = (as_of - time::Duration::days(61)).to_string();
+    let second_due = (as_of - time::Duration::days(30)).to_string();
+    let first = insert_http_receivable(&server, "AR-HTTP-001", 100_000_000, &first_due).await;
+    let second = insert_http_receivable(&server, "AR-HTTP-002", 200_000_000, &second_due).await;
+    let as_of = as_of.to_string();
     let body = json!({
         "allocations": [
             { "finance_document_id": first, "amount": "30" },
@@ -1894,13 +1899,13 @@ async fn finance_http_allocates_across_documents_replays_and_reports_historical_
     let aging = request(
         &server,
         "GET",
-        "/api/v1/finance/aging?as_of=2025-03-03&direction=receivable",
+        &format!("/api/v1/finance/aging?as_of={as_of}&direction=receivable"),
         Some(&server.manager_token),
         None,
     )
     .await;
     assert_eq!(aging.status, 200, "{aging:?}");
-    assert_eq!(aging.body["as_of"], "2025-03-03");
+    assert_eq!(aging.body["as_of"], as_of);
     for (id, outstanding, bucket, days) in [(first, "70", "61_90", 61), (second, "130", "1_30", 30)]
     {
         let item = aging.body["items"]
@@ -1946,7 +1951,7 @@ async fn finance_http_allocates_across_documents_replays_and_reports_historical_
     let restored_aging = request(
         &server,
         "GET",
-        "/api/v1/finance/aging?as_of=2025-03-03&direction=receivable",
+        &format!("/api/v1/finance/aging?as_of={as_of}&direction=receivable"),
         Some(&server.manager_token),
         None,
     )

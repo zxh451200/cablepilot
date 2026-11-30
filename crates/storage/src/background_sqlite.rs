@@ -189,6 +189,41 @@ impl SqliteDatabase {
         rows.into_iter().map(BackgroundJobRow::into_job).collect()
     }
 
+    pub(crate) async fn failed_background_jobs_health(
+        &self,
+        tenant_id: TenantId,
+        organization_id: OrganizationId,
+        limit: i64,
+    ) -> Result<Vec<cablepilot_core::domain::background::BackgroundJobHealth>, AppError> {
+        if limit <= 0 {
+            return Ok(Vec::new());
+        }
+        let rows: Vec<(Uuid, String, Option<String>, i64, Option<OffsetDateTime>)> =
+            sqlx::query_as(
+                "SELECT id, kind, error_code, attempts, finished_at FROM background_jobs \
+             WHERE tenant_id = ? AND organization_id = ? AND status = 'failed' \
+             ORDER BY finished_at DESC, id DESC LIMIT ?",
+            )
+            .bind(tenant_id)
+            .bind(organization_id)
+            .bind(limit)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(db_err)?;
+        Ok(rows
+            .into_iter()
+            .map(|(id, kind, error_code, attempts, finished_at)| {
+                cablepilot_core::domain::background::BackgroundJobHealth {
+                    id: id.into(),
+                    kind,
+                    error_code,
+                    attempts,
+                    finished_at,
+                }
+            })
+            .collect())
+    }
+
     pub(crate) async fn list_expired_background_jobs(
         &self,
         tenant_id: TenantId,
@@ -447,6 +482,30 @@ impl SqliteDatabase {
         let retried = result.rows_affected() == 1;
         tx.commit().await.map_err(db_err)?;
         Ok(retried)
+    }
+
+    pub(crate) async fn outbox_health_stats(
+        &self,
+        tenant_id: TenantId,
+    ) -> Result<OutboxStats, AppError> {
+        let row: OutboxStatsRow = sqlx::query_as(
+            "SELECT \
+                 COUNT(CASE WHEN published_at IS NULL AND dead_lettered_at IS NULL AND attempt_count = 0 THEN 1 END) AS pending, \
+                 COUNT(CASE WHEN published_at IS NULL AND dead_lettered_at IS NULL AND attempt_count > 0 THEN 1 END) AS retrying, \
+                 0 AS published, \
+                 COUNT(CASE WHEN dead_lettered_at IS NOT NULL THEN 1 END) AS dead_lettered \
+             FROM outbox_events WHERE tenant_id = ? AND published_at IS NULL",
+        )
+        .bind(tenant_id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(OutboxStats {
+            pending: row.pending,
+            published: 0,
+            retrying: row.retrying,
+            dead_lettered: row.dead_lettered,
+        })
     }
 
     pub(crate) async fn outbox_stats(&self, tenant_id: TenantId) -> Result<OutboxStats, AppError> {

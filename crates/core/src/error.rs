@@ -1,3 +1,4 @@
+use crate::ai_control::AiControlError;
 use crate::domain::invoice::InvoiceError;
 use crate::domain::DomainError;
 use thiserror::Error;
@@ -17,6 +18,8 @@ pub enum AppError {
     Validation(String),
     #[error("没有权限：{0}")]
     Forbidden(String),
+    #[error(transparent)]
+    AiControl(#[from] AiControlError),
     #[error("数据库错误：{0}")]
     Storage(String),
 }
@@ -31,6 +34,7 @@ impl AppError {
             Self::Conflict(_) => "CONFLICT",
             Self::Validation(_) => "VALIDATION_FAILED",
             Self::Forbidden(_) => "FORBIDDEN",
+            Self::AiControl(error) => error.code(),
             Self::Storage(_) => "STORAGE_ERROR",
         }
     }

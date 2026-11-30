@@ -274,6 +274,7 @@ fn finance_allowed(ai_invoke: bool, finance_view: bool) -> bool {
         .map(str::to_string)
         .collect(),
         authorization: Default::default(),
+        team_ids: Vec::new(),
     };
     AiToolRegistry::catalog()
         .into_iter()

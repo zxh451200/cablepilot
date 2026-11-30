@@ -59,10 +59,7 @@ impl ReelAssetService {
         Self { db }
     }
 
-    pub async fn settings(
-        &self,
-        tenant_id: TenantId,
-    ) -> Result<CompanySettings, AppError> {
+    pub async fn settings(&self, tenant_id: TenantId) -> Result<CompanySettings, AppError> {
         self.db.get_company_settings(tenant_id).await
     }
 
@@ -78,7 +75,8 @@ impl ReelAssetService {
             command.tenant_id,
             &command.idempotency_key,
         )
-        .await? {
+        .await?
+        {
             return Ok(settings);
         }
         let mut settings = tx
@@ -86,7 +84,9 @@ impl ReelAssetService {
             .await?
             .unwrap_or_else(|| CompanySettings::disabled(command.tenant_id));
         if settings.version != command.expected_version {
-            return Err(AppError::Conflict("企业设置版本已变化，请刷新后重试".into()));
+            return Err(AppError::Conflict(
+                "企业设置版本已变化，请刷新后重试".into(),
+            ));
         }
         settings.reel_asset_lending = command.reel_asset_lending;
         settings.version += 1;
@@ -101,7 +101,13 @@ impl ReelAssetService {
             &settings,
         )
         .await?;
-        save_replay(&mut tx, command.tenant_id, &command.idempotency_key, &settings).await?;
+        save_replay(
+            &mut tx,
+            command.tenant_id,
+            &command.idempotency_key,
+            &settings,
+        )
+        .await?;
         tx.commit().await?;
         Ok(settings)
     }
@@ -112,7 +118,14 @@ impl ReelAssetService {
     ) -> Result<ReelAssetState, AppError> {
         validate_key(&command.idempotency_key)?;
         let mut tx = self.db.begin().await?;
-        if let Some(state) = replay::<CreateReelAssetCommand>(&mut tx, &command).await? {
+        if let Some(state) = replay::<CreateReelAssetCommand, ReelAssetState>(
+            &mut tx,
+            &command,
+            command.tenant_id,
+            &command.idempotency_key,
+        )
+        .await?
+        {
             return Ok(state);
         }
         require_enabled(&mut tx, command.tenant_id).await?;
@@ -162,16 +175,19 @@ impl ReelAssetService {
     ) -> Result<ReelAssetState, AppError> {
         validate_key(&command.idempotency_key)?;
         let mut tx = self.db.begin().await?;
-        if let Some(state) = replay::<CreateReelAssetCommand>(&mut tx, &command).await? {
+        if let Some(state) = replay::<ReelAssetTransitionCommand, ReelAssetState>(
+            &mut tx,
+            &command,
+            command.tenant_id,
+            &command.idempotency_key,
+        )
+        .await?
+        {
             return Ok(state);
         }
         require_enabled(&mut tx, command.tenant_id).await?;
         let mut state = tx
-            .lock_reel_asset(
-                command.tenant_id,
-                command.organization_id,
-                command.asset_id,
-            )
+            .lock_reel_asset(command.tenant_id, command.organization_id, command.asset_id)
             .await?
             .ok_or_else(|| AppError::NotFound(format!("盘具 {}", command.asset_id)))?;
         if state.asset.version != command.expected_version {
@@ -183,11 +199,12 @@ impl ReelAssetService {
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .map(str::to_string);
-        let partner_id = match command.action {
+        let loan_id = state.asset.open_loan_id;
+        match command.action {
             ReelAssetAction::Lend => {
-                let partner_id = command.partner_id.ok_or_else(|| {
-                    AppError::Validation("借出盘具必须指定往来单位".into())
-                })?;
+                let partner_id = command
+                    .partner_id
+                    .ok_or_else(|| AppError::Validation("借出盘具必须指定往来单位".into()))?;
                 require_partner(&mut tx, command.tenant_id, partner_id).await?;
                 if state.asset.status != ReelAssetStatus::Available
                     || state.asset.open_loan_id.is_some()
@@ -198,10 +215,13 @@ impl ReelAssetService {
                 state.asset.status = ReelAssetStatus::Lent;
                 state.asset.open_loan_id = Some(new_id());
                 state.deposit.receive(state.asset.deposit_amount)?;
+                let open_loan_id = state.asset.open_loan_id;
+                let deposit_amount = state.asset.deposit_amount;
                 push_event(
                     &mut state,
                     ReelAssetEventKind::Lent,
-                    partner_id,
+                    open_loan_id,
+                    Some(partner_id),
                     Money::ZERO,
                     reason,
                     command.actor_user_id,
@@ -210,13 +230,14 @@ impl ReelAssetService {
                     push_event(
                         &mut state,
                         ReelAssetEventKind::DepositReceived,
-                        partner_id,
-                        state.asset.deposit_amount,
+                        open_loan_id,
+                        Some(partner_id),
+                        deposit_amount,
                         None,
                         command.actor_user_id,
                     );
                 }
-                partner_id
+                Some(partner_id)
             }
             ReelAssetAction::Return => {
                 if state.asset.status != ReelAssetStatus::Lent {
@@ -231,11 +252,11 @@ impl ReelAssetService {
                     .ok_or_else(|| AppError::Storage("借出盘具缺少原借入单位".into()))?;
                 let refund = state.deposit.refund()?;
                 state.asset.status = ReelAssetStatus::Available;
-                state.asset.open_loan_id = None;
                 push_event(
                     &mut state,
                     ReelAssetEventKind::Returned,
-                    partner_id,
+                    loan_id,
+                    Some(partner_id),
                     Money::ZERO,
                     reason,
                     command.actor_user_id,
@@ -244,13 +265,15 @@ impl ReelAssetService {
                     push_event(
                         &mut state,
                         ReelAssetEventKind::DepositRefunded,
-                        partner_id,
+                        loan_id,
+                        Some(partner_id),
                         refund,
                         None,
                         command.actor_user_id,
                     );
                 }
-                partner_id
+                state.asset.open_loan_id = None;
+                Some(partner_id)
             }
             ReelAssetAction::Lose => {
                 if state.asset.status != ReelAssetStatus::Lent || reason.is_none() {
@@ -259,11 +282,11 @@ impl ReelAssetService {
                 let partner_id = require_open_partner(&state)?;
                 let forfeited = state.deposit.forfeit()?;
                 state.asset.status = ReelAssetStatus::Lost;
-                state.asset.open_loan_id = None;
                 push_event(
                     &mut state,
                     ReelAssetEventKind::Lost,
-                    partner_id,
+                    loan_id,
+                    Some(partner_id),
                     Money::ZERO,
                     reason,
                     command.actor_user_id,
@@ -272,13 +295,15 @@ impl ReelAssetService {
                     push_event(
                         &mut state,
                         ReelAssetEventKind::DepositForfeited,
-                        partner_id,
+                        loan_id,
+                        Some(partner_id),
                         forfeited,
                         None,
                         command.actor_user_id,
                     );
                 }
-                partner_id
+                state.asset.open_loan_id = None;
+                Some(partner_id)
             }
             ReelAssetAction::Scrap => {
                 if !matches!(
@@ -295,11 +320,12 @@ impl ReelAssetService {
                 };
                 let forfeited = state.deposit.forfeit()?;
                 state.asset.status = ReelAssetStatus::Scrapped;
-                state.asset.open_loan_id = None;
+                let event_partner_id = partner_id.or(state.asset.owner_partner_id);
                 push_event(
                     &mut state,
                     ReelAssetEventKind::Scrapped,
-                    partner_id.unwrap_or(state.asset.owner_partner_id.unwrap_or(command.actor_user_id.into())),
+                    loan_id,
+                    event_partner_id,
                     Money::ZERO,
                     reason,
                     command.actor_user_id,
@@ -308,13 +334,15 @@ impl ReelAssetService {
                     push_event(
                         &mut state,
                         ReelAssetEventKind::DepositForfeited,
-                        partner_id,
+                        loan_id,
+                        event_partner_id,
                         forfeited,
                         None,
                         command.actor_user_id,
                     );
                 }
-                partner_id.unwrap_or(state.asset.owner_partner_id)
+                state.asset.open_loan_id = None;
+                event_partner_id
             }
         };
         state.asset.version += 1;
@@ -368,6 +396,7 @@ fn require_open_partner(state: &ReelAssetState) -> Result<PartnerId, AppError> {
 fn push_event(
     state: &mut ReelAssetState,
     kind: ReelAssetEventKind,
+    loan_id: Option<DocumentId>,
     partner_id: Option<PartnerId>,
     amount: Money,
     reason: Option<String>,
@@ -376,7 +405,7 @@ fn push_event(
     state.events.push(ReelAssetEvent::new(
         &state.asset,
         kind,
-        state.asset.open_loan_id,
+        loan_id,
         partner_id,
         amount,
         reason,
@@ -403,20 +432,21 @@ async fn require_partner(
     tenant_id: TenantId,
     partner_id: PartnerId,
 ) -> Result<(), AppError> {
-    if tx
-        .partner_exists(tenant_id, partner_id)
-        .await?
-    {
+    if tx.partner_exists(tenant_id, partner_id).await? {
         Ok(())
     } else {
-        Err(AppError::Validation("往来单位不存在或不属于当前企业".into()))
+        Err(AppError::Validation(
+            "往来单位不存在或不属于当前企业".into(),
+        ))
     }
 }
 
 fn validate_key(key: &str) -> Result<(), AppError> {
     let key = key.trim();
-    if key.is_empty() || key.len() > 128 {
-        return Err(AppError::Validation("幂等键不能为空且不能超过 128 字节".into()));
+    if key.is_empty() || key.chars().count() > 200 {
+        return Err(AppError::Validation(
+            "幂等键不能为空且不能超过 200 字符".into(),
+        ));
     }
     Ok(())
 }
@@ -446,7 +476,8 @@ async fn save_replay<T: Serialize>(
 ) -> Result<(), AppError> {
     let response = serde_json::to_string(response)
         .map_err(|error| AppError::Storage(format!("盘具响应序列化失败：{error}")))?;
-    tx.save_idempotency_response(tenant_id, key, &response).await
+    tx.save_idempotency_response(tenant_id, key, &response)
+        .await
 }
 
 async fn audit<T: Serialize>(

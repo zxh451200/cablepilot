@@ -4,8 +4,11 @@
 
 use crate::app::CablePilotApp;
 use crate::theme::{self, color};
+use crate::views::attachments;
 use crate::workbench::{clear, field, picker_row, section_title, text_of};
+use cablepilot_core::domain::attachment::AttachmentSourceType;
 use cablepilot_core::domain::ids::SkuId;
+use cablepilot_core::domain::purchase::GoodsReceiptStatus;
 use cablepilot_core::domain::reel::QualityStatus;
 use gpui_kit::component::button::*;
 use gpui_kit::component::input::InputState;
@@ -139,6 +142,97 @@ pub fn render(
         "说明：只有“已放行”的盘会直接进入可用状态；其它质检状态的盘入库后处于隔离状态，不能出库。",
     );
 
+    let mut receipt_table = div().w_full().min_w_0().flex().flex_col().child(
+        div()
+            .w_full()
+            .flex()
+            .flex_row()
+            .bg(color(theme::BACKGROUND))
+            .font_weight(FontWeight::BOLD)
+            .child(div().flex_1().px_2().py_0p5().child("收货单"))
+            .child(div().px_2().py_0p5().child("操作")),
+    );
+    for (receipt, lines) in &wb.goods_receipts {
+        let receipt_id = receipt.id;
+        let selected = wb.purchase_form.attachment_receipt == Some(receipt_id);
+        let status = match receipt.status {
+            GoodsReceiptStatus::Draft => "草稿",
+            GoodsReceiptStatus::Posted => "已过账",
+        };
+        let button = Button::new(SharedString::from(format!(
+            "receive-gr-attachments-{receipt_id}"
+        )))
+        .ghost()
+        .compact()
+        .label(if selected { "收起附件" } else { "附件" })
+        .on_click(cx.listener(move |app, _, _, cx| {
+            let wb = app.workbench.as_mut().unwrap();
+            let form = &mut wb.purchase_form;
+            if !attachments::select_attachment_source(
+                &mut form.receipt_attachments,
+                &mut form.attachment_receipt,
+                receipt_id,
+            ) {
+                wb.set_error("附件正在处理或上传结果待确认，暂不能切换收货单。");
+            }
+            cx.notify();
+        }));
+        receipt_table = receipt_table.child(
+            div()
+                .w_full()
+                .flex()
+                .flex_row()
+                .items_center()
+                .bg(color(theme::SURFACE))
+                .border_b_1()
+                .border_color(color(theme::BORDER))
+                .child(div().flex_1().min_w_0().px_2().py_0p5().child(format!(
+                    "{} · {status} · {} 行",
+                    receipt.document_no,
+                    lines.len()
+                )))
+                .child(div().px_2().py_0p5().child(button)),
+        );
+    }
+    if wb.goods_receipts.is_empty() {
+        receipt_table = receipt_table.child(
+            div()
+                .p_2()
+                .text_color(color(theme::TEXT_SECONDARY))
+                .child("还没有采购收货单可关联附件。"),
+        );
+    }
+    let selected_receipt_attachments = wb.purchase_form.attachment_receipt.and_then(|receipt_id| {
+        wb.goods_receipts
+            .iter()
+            .find(|(receipt, _)| receipt.id == receipt_id)
+            .map(|(receipt, _)| (receipt.document_no.clone(), receipt.id))
+    });
+    let selected_receipt_attachments =
+        if let Some((document_no, receipt_id)) = selected_receipt_attachments {
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(section_title(&format!("收货单附件 · {document_no}")))
+                .child(attachments::render(
+                    wb,
+                    AttachmentSourceType::GoodsReceipt,
+                    receipt_id,
+                    cx,
+                ))
+                .into_any_element()
+        } else {
+            div().into_any_element()
+        };
+    let receipt_attachment_section = div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(section_title("采购收货附件"))
+        .child(receipt_table)
+        .child(selected_receipt_attachments);
+
     let (Some(reel_code), Some(lot_code), Some(length_m), Some(cost_value)) = (
         wb.receive.reel_code.clone(),
         wb.receive.lot_code.clone(),
@@ -244,6 +338,7 @@ pub fn render(
                 .child(hint)
                 .child(submit),
         )
+        .child(receipt_attachment_section)
         .into_any_element()
 }
 

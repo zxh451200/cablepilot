@@ -181,6 +181,7 @@ async fn main() -> anyhow::Result<()> {
                         .collect(),
                     authorization:
                         cablepilot_core::domain::identity::AuthorizationPolicy::unrestricted(),
+                    team_ids: Vec::new(),
                 },
             };
             let listen =

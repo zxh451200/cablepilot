@@ -99,6 +99,7 @@ async fn spawn_server_with_db() -> (
             display_name: "引导管理员".into(),
             permissions: permission::ALL.iter().map(|p| p.to_string()).collect(),
             authorization: cablepilot_core::domain::identity::AuthorizationPolicy::unrestricted(),
+            team_ids: Vec::new(),
         },
     };
     let database: Arc<dyn cablepilot_core::repository::Database> = db.clone();
@@ -468,6 +469,7 @@ async fn sales_return_posts_pending_child_and_ar_credit_with_guards() {
     let (order, order_lines) = backend
         .create_sales_order(CreateSalesOrderInput {
             customer_id: customer.id,
+            team_id: None,
             lines: vec![CreateSalesOrderLineInput {
                 sku_id: sku.id,
                 ordered_qty: d("40"),

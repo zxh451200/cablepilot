@@ -1,14 +1,16 @@
 //! 财务往来页：账龄查询、跨单收付款分配、收付款流水与整笔冲销。
 
 use crate::app::CablePilotApp;
-use crate::backend::{PendingWrite, RecordPaymentInput, ReversePaymentInput};
+use crate::backend::{
+    PendingWrite, RecordPaymentInput, ReversePaymentInput, VoidFinanceDocumentInput,
+};
 use crate::theme::{self, color};
 use crate::workbench::{field, finish_action, section_title, Workbench};
 use cablepilot_core::domain::finance::{
     AgingBucket, FinanceAgingQuery, FinancePayment, FinancePaymentStatus, NewPaymentAllocation,
 };
 use cablepilot_core::domain::identity::permission;
-use cablepilot_core::domain::purchase::{FinanceDirection, FinanceStatus};
+use cablepilot_core::domain::purchase::{FinanceDirection, FinanceDocument, FinanceStatus};
 use gpui_kit::component::button::*;
 use gpui_kit::component::input::InputState;
 use gpui_kit::component::scroll::ScrollableElement as _;
@@ -27,8 +29,11 @@ pub struct SettleDraft {
     pub allocations: Vec<NewPaymentAllocation>,
     pub reversal_payment_id: Option<Uuid>,
     pub reversal_reason: Option<Entity<InputState>>,
+    pub void_document: Option<FinanceDocument>,
+    pub void_reason: Option<Entity<InputState>>,
     pub(crate) pending_payment: PendingWrite<RecordPaymentInput>,
     pub(crate) pending_reversal: PendingWrite<ReversePaymentInput>,
+    pub(crate) pending_void: PendingWrite<VoidFinanceDocumentInput>,
     pub aging_as_of: Option<Entity<InputState>>,
     pub due_from: Option<Entity<InputState>>,
     pub due_to: Option<Entity<InputState>>,
@@ -45,6 +50,10 @@ impl SettleDraft {
         if self.reversal_reason.is_none() {
             self.reversal_reason =
                 Some(cx.new(|cx| InputState::new(window, cx).placeholder("冲销原因（必填）")));
+        }
+        if self.void_reason.is_none() {
+            self.void_reason =
+                Some(cx.new(|cx| InputState::new(window, cx).placeholder("作废原因（必填）")));
         }
         if self.aging_as_of.is_none() {
             self.aging_as_of = Some(cx.new(|cx| {
@@ -72,8 +81,10 @@ impl SettleDraft {
         self.document_id = None;
         self.allocations.clear();
         self.reversal_payment_id = None;
+        self.void_document = None;
         self.pending_payment.clear();
         self.pending_reversal.clear();
+        self.pending_void.clear();
     }
 }
 
@@ -86,6 +97,7 @@ pub fn render(
     wb.settle_form.ensure(window, cx);
     let can_post_payment = wb.access.can(permission::FINANCE_PAYMENT_POST);
     let can_post_reversal = wb.access.can(permission::FINANCE_REVERSAL_POST);
+    let can_void_document = wb.access.can(permission::FINANCE_MANAGE);
 
     let aging_buckets: BTreeMap<Uuid, AgingBucket> = wb
         .finance_aging
@@ -120,8 +132,8 @@ pub fn render(
         .into_iter()
         .map(String::from)
         .collect(),
-        1,
-        None,
+        280,
+        Vec::new(),
         true,
     ));
     for document in &wb.finance_documents {
@@ -132,22 +144,48 @@ pub fn render(
                 FinanceStatus::Open | FinanceStatus::PartiallySettled
             )
             && document.amount.value() > Decimal::ZERO;
-        let action = open.then(|| {
-            Button::new(SharedString::from(format!("fin-allocate-{document_id}")))
-                .ghost()
-                .compact()
-                .label(if document.direction == FinanceDirection::Receivable {
-                    "分配收款"
-                } else {
-                    "分配付款"
-                })
-                .on_click(cx.listener(move |app, _, window, cx| {
-                    let wb = app.workbench.as_mut().unwrap();
-                    wb.settle_form.document_id = Some(document_id);
-                    wb.settle_form.clear_amount(window, cx);
-                    cx.notify();
-                }))
-        });
+        let mut actions = Vec::new();
+        if open {
+            actions.push(
+                Button::new(SharedString::from(format!("fin-allocate-{document_id}")))
+                    .ghost()
+                    .compact()
+                    .label(if document.direction == FinanceDirection::Receivable {
+                        "分配收款"
+                    } else {
+                        "分配付款"
+                    })
+                    .on_click(cx.listener(move |app, _, window, cx| {
+                        let wb = app.workbench.as_mut().unwrap();
+                        wb.settle_form.document_id = Some(document_id);
+                        wb.settle_form.clear_amount(window, cx);
+                        cx.notify();
+                    })),
+            );
+        }
+        if can_void_document && document_can_be_voided(document) {
+            actions.push(
+                Button::new(SharedString::from(format!("fin-void-{document_id}")))
+                    .ghost()
+                    .danger()
+                    .compact()
+                    .label("作废")
+                    .on_click(cx.listener(move |app, _, window, cx| {
+                        let wb = app.workbench.as_mut().unwrap();
+                        wb.settle_form.void_document = wb
+                            .finance_documents
+                            .iter()
+                            .find(|document| document.id == document_id)
+                            .cloned();
+                        if let Some(reason) = wb.settle_form.void_reason.as_ref() {
+                            reason.update(cx, |state, state_cx| {
+                                state.set_value("", window, state_cx)
+                            });
+                        }
+                        cx.notify();
+                    })),
+            );
+        }
         document_table = document_table.child(row(
             vec![
                 document.document_no.clone(),
@@ -167,8 +205,8 @@ pub fn render(
                     .into(),
                 String::new(),
             ],
-            1,
-            action,
+            280,
+            actions,
             false,
         ));
     }
@@ -181,6 +219,7 @@ pub fn render(
         );
     }
 
+    let void_form = render_void_form(wb, window, cx, can_void_document);
     let allocation_form =
         render_allocation_form(wb, window, cx, &document_numbers, can_post_payment);
     let payment_table = render_payments(wb, window, cx, &document_numbers, can_post_reversal);
@@ -206,6 +245,7 @@ pub fn render(
                 .id("finance-documents-scroll")
                 .child(document_table),
         )
+        .child(void_form)
         .child(allocation_form)
         .child(section_title("收付款流水与冲销"))
         .child(payment_table)
@@ -417,6 +457,156 @@ fn render_aging_form(
         .into_any_element()
 }
 
+fn render_void_form(
+    wb: &mut Workbench,
+    _window: &mut Window,
+    cx: &mut Context<CablePilotApp>,
+    can_void_document: bool,
+) -> AnyElement {
+    if !can_void_document {
+        return div().into_any_element();
+    }
+    let pending = wb.settle_form.pending_void.request();
+    let selected = wb.settle_form.void_document.clone();
+    let request = pending.clone().or_else(|| {
+        selected.as_ref().map(|document| VoidFinanceDocumentInput {
+            document_id: document.id,
+            expected_version: document.version,
+            reason: String::new(),
+            idempotency_key: String::new(),
+        })
+    });
+    let Some(request) = request else {
+        return div().into_any_element();
+    };
+    let current = wb
+        .finance_documents
+        .iter()
+        .find(|document| document.id == request.document_id)
+        .cloned()
+        .or(selected);
+    if pending.is_none() {
+        let Some(document) = current.as_ref() else {
+            return div().into_any_element();
+        };
+        if !document_can_be_voided(document) {
+            return div()
+                .text_color(color(theme::TEXT_SECONDARY))
+                .child("该单据已变化；已核销、贷项或已作废单据不能作废。")
+                .into_any_element();
+        }
+    }
+    let retrying = pending.is_some();
+    let reason_control = if let Some(pending) = pending.as_ref() {
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .text_color(color(theme::TEXT_SECONDARY))
+            .child("上次请求结果未知；重试会保留原版本、原因和幂等键。")
+            .child(format!("原作废原因：{}", pending.reason))
+            .into_any_element()
+    } else {
+        let Some(reason_state) = wb.settle_form.void_reason.clone() else {
+            return div().into_any_element();
+        };
+        field("作废原因", &reason_state, 320.).into_any_element()
+    };
+    let document_label = current
+        .as_ref()
+        .map(|document| document.document_no.clone())
+        .unwrap_or_else(|| request.document_id.to_string());
+    div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .mt_2()
+        .p_2()
+        .bg(color(theme::SURFACE))
+        .rounded_sm()
+        .border_1()
+        .border_color(color(theme::WARNING))
+        .child(div().font_weight(FontWeight::BOLD).child(format!(
+            "作废财务单据 {document_label}（版本 {}）",
+            request.expected_version
+        )))
+        .child("仅作废未核销的正向单据；不会删除来源单据或收付款历史。")
+        .child(reason_control)
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .gap_2()
+                .child(
+                    Button::new("fin-void-go")
+                        .danger()
+                        .label(if retrying {
+                            "重试原作废请求"
+                        } else {
+                            "确认作废"
+                        })
+                        .on_click(cx.listener(move |app, _, window, cx| {
+                            let wb = app.workbench.as_mut().unwrap();
+                            let input = if let Some(pending) = wb.settle_form.pending_void.request()
+                            {
+                                pending
+                            } else {
+                                let reason = wb
+                                    .settle_form
+                                    .void_reason
+                                    .as_ref()
+                                    .map(|state| state.read(cx).value().to_string())
+                                    .unwrap_or_default();
+                                if reason.trim().is_empty() {
+                                    wb.set_error("作废原因不能为空");
+                                    cx.notify();
+                                    return;
+                                }
+                                let input = VoidFinanceDocumentInput {
+                                    document_id: request.document_id,
+                                    expected_version: request.expected_version,
+                                    reason: reason.trim().to_string(),
+                                    idempotency_key: String::new(),
+                                };
+                                wb.settle_form.pending_void.prepare(input)
+                            };
+                            let backend = wb.backend.clone();
+                            match wb.runtime.block_on(backend.void_finance_document(input)) {
+                                Ok(_) => {
+                                    finish_action(wb, "财务单据作废", Ok(()), true);
+                                    wb.settle_form.reset();
+                                    if let Some(reason) = wb.settle_form.void_reason.as_ref() {
+                                        reason.update(cx, |state, state_cx| {
+                                            state.set_value("", window, state_cx)
+                                        });
+                                    }
+                                }
+                                Err(error) => wb.set_error(format!("财务单据作废失败：{error}")),
+                            }
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    Button::new("fin-void-cancel")
+                        .ghost()
+                        .label("取消")
+                        .on_click(cx.listener(|app, _, _, cx| {
+                            let wb = app.workbench.as_mut().unwrap();
+                            wb.settle_form.void_document = None;
+                            wb.settle_form.pending_void.clear();
+                            cx.notify();
+                        })),
+                ),
+        )
+        .into_any_element()
+}
+
+fn document_can_be_voided(document: &FinanceDocument) -> bool {
+    document.status == FinanceStatus::Open
+        && document.amount.value() > Decimal::ZERO
+        && document.settled_amount.value() == Decimal::ZERO
+}
+
 fn render_allocation_form(
     wb: &mut Workbench,
     _window: &mut Window,
@@ -601,7 +791,7 @@ fn render_payments(
         .map(String::from)
         .collect(),
         1,
-        None,
+        Vec::new(),
         true,
     ));
     for (payment, allocations) in &wb.finance_payments {
@@ -648,7 +838,7 @@ fn render_payments(
                 String::new(),
             ],
             1,
-            action,
+            action.into_iter().collect(),
             false,
         ));
     }
@@ -783,7 +973,7 @@ fn parse_optional_date(
     }
 }
 
-fn row(cells: Vec<String>, action_width: usize, action: Option<Button>, header: bool) -> gpui::Div {
+fn row(cells: Vec<String>, action_width: usize, actions: Vec<Button>, header: bool) -> gpui::Div {
     let mut row = div()
         .flex()
         .flex_row()
@@ -794,18 +984,23 @@ fn row(cells: Vec<String>, action_width: usize, action: Option<Button>, header: 
         }))
         .when(header, |div| div.font_weight(FontWeight::BOLD));
     let count = cells.len();
-    let mut action = action;
+    let mut actions = actions;
     for (index, cell) in cells.into_iter().enumerate() {
         let is_action_cell = index + 1 == count && action_width > 0;
         let cell_div = if is_action_cell {
-            div().w(px(140.)).flex_shrink_0()
+            div().w(px(action_width as f32)).flex_shrink_0()
         } else {
             div().flex_1().min_w(px(80.))
         };
         let content: AnyElement = if is_action_cell {
-            match action.take() {
-                Some(action) => action.into_any_element(),
-                None => cell.into_any_element(),
+            if actions.is_empty() {
+                cell.into_any_element()
+            } else {
+                let mut buttons = div().flex().flex_row().gap_1();
+                for action in actions.drain(..) {
+                    buttons = buttons.child(action);
+                }
+                buttons.into_any_element()
             }
         } else {
             cell.into_any_element()
@@ -820,4 +1015,56 @@ fn row(cells: Vec<String>, action_width: usize, action: Option<Button>, header: 
         );
     }
     row
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn document(amount: i64, settled: i64, status: FinanceStatus) -> FinanceDocument {
+        FinanceDocument {
+            id: Uuid::now_v7(),
+            tenant_id: Uuid::now_v7(),
+            organization_id: Uuid::now_v7(),
+            document_no: "FIN-ELIGIBILITY".into(),
+            direction: FinanceDirection::Receivable,
+            partner_id: None,
+            source_document_type: "sales_order".into(),
+            source_document_id: Uuid::now_v7(),
+            amount: Money::new(Decimal::from(amount), "amount").unwrap(),
+            settled_amount: Money::new(Decimal::from(settled), "settled").unwrap(),
+            status,
+            due_date: None,
+            version: 1,
+        }
+    }
+
+    #[test]
+    fn void_action_only_offers_positive_fully_unsettled_open_documents() {
+        assert!(document_can_be_voided(&document(
+            100,
+            0,
+            FinanceStatus::Open
+        )));
+        assert!(!document_can_be_voided(&document(
+            100,
+            1,
+            FinanceStatus::PartiallySettled
+        )));
+        assert!(!document_can_be_voided(&document(
+            100,
+            100,
+            FinanceStatus::Settled
+        )));
+        assert!(!document_can_be_voided(&document(
+            -100,
+            0,
+            FinanceStatus::Open
+        )));
+        assert!(!document_can_be_voided(&document(
+            100,
+            0,
+            FinanceStatus::Void
+        )));
+    }
 }

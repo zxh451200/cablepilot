@@ -1461,6 +1461,7 @@ mod tests {
                 .iter()
                 .map(|value| (*value).into())
                 .collect(),
+            reel_asset_amounts_redacted: false,
         }
     }
 

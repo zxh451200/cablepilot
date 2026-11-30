@@ -7,12 +7,14 @@
 use cablepilot_core::ai::AiToolRegistry;
 use cablepilot_core::domain::identity::{
     permission, AccessEffect, AuthContext, AuthorizationPolicy, DataScopeRule, FieldPermissionRule,
-    NewUser, ScopeType,
+    NewRole, NewUser, ScopeType,
 };
 use cablepilot_core::domain::ids::new_id;
 use cablepilot_core::domain::master::Company;
 use cablepilot_core::domain::partner::PartnerType;
+use cablepilot_core::domain::purchase::{FinanceDirection, FinanceDocument, FinanceStatus};
 use cablepilot_core::domain::quality::QualityDecision;
+use cablepilot_core::domain::quantity::Money;
 use cablepilot_core::domain::quote::QuoteStatus;
 use cablepilot_core::domain::reel::{CableReel, QualityStatus, ReelStatus};
 use cablepilot_core::domain::reservation::{ReservationStatus, StockReservation};
@@ -27,14 +29,16 @@ use cablepilot_core::services::{
 use cablepilot_core::AppError;
 use cablepilot_desktop::backend::{
     BusinessBackend, CloseTransferInput, ConfirmShipmentSignoffInput, CreatePartnerInput,
-    CreateQuoteInput, CreateQuoteLineInput, CreateSalesOrderInput, CreateSalesOrderLineInput,
-    CreateShipmentInput, CreateShipmentSignoffInput, CreateTransferInput, CreateTransferLineInput,
-    CutInput, DecideQualityInput, DeliverLineInput, LinkShipmentEvidenceInput, NewUserInput,
+    CreateQuoteInput, CreateQuoteLineInput, CreateReceiptInput, CreateReceiptLineInput,
+    CreateSalesOrderInput, CreateSalesOrderLineInput, CreateShipmentInput,
+    CreateShipmentSignoffInput, CreateTransferInput, CreateTransferLineInput, CutInput,
+    DecideQualityInput, DeliverLineInput, LinkShipmentEvidenceInput, NewUserInput,
     OpenShipmentExceptionInput, ReceiveInput, ReceiveTransferLineInput,
     RecordShipmentTrackingInput, ReleaseLegacyReservationInput, ReleaseReservationInput,
     ReplaceAuthorizationInput, ReserveOrderLineInput, ResolveShipmentExceptionInput, ServerConfig,
     SetReelFrozenInput, ShipmentSignoffLineInput, SubmitQualityInput, TransferOrderAction,
-    TransferOrderActionInput, TransferReelInput, UploadAttachmentInput, WorkspaceBackend,
+    TransferOrderActionInput, TransferReelInput, UploadAttachmentInput, VoidFinanceDocumentInput,
+    WorkspaceBackend,
 };
 use cablepilot_desktop::workbench::Tab;
 use rust_decimal::Decimal;
@@ -123,6 +127,7 @@ async fn spawn_server_with_db() -> (
             display_name: "引导管理员".into(),
             permissions: permission::ALL.iter().map(|p| p.to_string()).collect(),
             authorization: cablepilot_core::domain::identity::AuthorizationPolicy::unrestricted(),
+            team_ids: Vec::new(),
         },
     };
     let database: Arc<dyn cablepilot_core::repository::Database> = db.clone();
@@ -181,6 +186,7 @@ async fn seed_legacy_http(
         .reel;
     let create_order = || CreateSalesOrderInput {
         customer_id: customer.id,
+        team_id: None,
         lines: vec![CreateSalesOrderLineInput {
             sku_id: sku.id,
             ordered_qty: d("20"),
@@ -270,6 +276,7 @@ async fn pairing_load_and_full_reel_loop() {
     let (order, order_lines) = backend
         .create_sales_order(CreateSalesOrderInput {
             customer_id: partner.id,
+            team_id: None,
             lines: vec![CreateSalesOrderLineInput {
                 sku_id: sku.id,
                 ordered_qty: d("300"),
@@ -551,6 +558,7 @@ async fn desktop_quote_and_sales_approval_workflow() {
             backend
                 .create_sales_order(CreateSalesOrderInput {
                     customer_id,
+                    team_id: None,
                     lines: vec![CreateSalesOrderLineInput {
                         sku_id,
                         ordered_qty: qty,
@@ -571,6 +579,7 @@ async fn desktop_quote_and_sales_approval_workflow() {
             backend
                 .create_quote(CreateQuoteInput {
                     customer_id,
+                    team_id: None,
                     lines: vec![CreateQuoteLineInput {
                         sku_id,
                         quoted_qty: d("10"),
@@ -760,6 +769,7 @@ async fn partial_delivery_consumes_reservation_and_close_requires_reason() {
     let (order, lines) = backend
         .create_sales_order(CreateSalesOrderInput {
             customer_id: customer.id,
+            team_id: None,
             lines: vec![CreateSalesOrderLineInput {
                 sku_id: sku.id,
                 ordered_qty: d("100"),
@@ -1107,6 +1117,122 @@ async fn warehouse_role_loads_only_available_modules() {
     assert!(matches!(
         backend.list_managed_users().await,
         Err(cablepilot_core::AppError::Forbidden(_))
+    ));
+}
+
+#[tokio::test]
+async fn receive_only_account_can_manage_goods_receipt_attachments_without_purchase_tab() {
+    use cablepilot_core::domain::attachment::{AttachmentSourceType, AttachmentVisibility};
+
+    let (config, tenant, identity) = spawn_server().await;
+    let admin = BusinessBackend::new(config.clone());
+    let sku = admin
+        .create_sku("SKU-RECEIVE-ATTACH-HTTP", "收货附件测试盘", true)
+        .await
+        .unwrap();
+    let (receipt, _) = admin
+        .create_goods_receipt(CreateReceiptInput {
+            purchase_order_id: None,
+            lines: vec![CreateReceiptLineInput {
+                purchase_order_line_id: None,
+                sku_id: sku.id,
+                reel_code: "R-RECEIVE-ATTACH-HTTP".into(),
+                lot_code: None,
+                received_length_m: d("10"),
+                cost_value: d("100"),
+                quality_status: QualityStatus::Released,
+            }],
+            note: None,
+        })
+        .await
+        .unwrap();
+    let admin_user = identity
+        .list_users(tenant)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|user| user.login_name == "bootstrap-admin")
+        .unwrap();
+    let role = identity
+        .create_role(
+            tenant,
+            admin_user.id,
+            NewRole {
+                role_code: "desktop_receive_only".into(),
+                role_name: "仅桌面收货附件".into(),
+                permissions: vec![permission::INVENTORY_RECEIVE.into()],
+            },
+            "desktop-receive-only-role",
+        )
+        .await
+        .unwrap();
+    identity
+        .create_user_with_actor(
+            tenant,
+            NewUser {
+                login_name: "desktop-receive-only".into(),
+                display_name: "仅收货附件账号".into(),
+                password: Some("receive-only-password".into()),
+            },
+            &[&role.role_code],
+            Some(admin_user.id),
+        )
+        .await
+        .unwrap();
+    let login = BusinessBackend::login(
+        &config.server_url,
+        "desktop-receive-only",
+        "receive-only-password",
+    )
+    .await
+    .unwrap();
+    let backend = BusinessBackend::new(ServerConfig {
+        server_url: config.server_url,
+        api_token: login.token,
+    });
+
+    let data = backend.load().await.unwrap();
+    assert!(data.access.can(permission::INVENTORY_RECEIVE));
+    assert!(!data.access.can(permission::PURCHASE_MANAGE));
+    assert!(data
+        .goods_receipts
+        .iter()
+        .any(|(loaded, _)| loaded.id == receipt.id));
+    assert!(Tab::Receive.is_available(&data.access));
+    assert!(!Tab::Purchase.is_available(&data.access));
+
+    let uploaded = backend
+        .upload_attachment(UploadAttachmentInput {
+            source_type: AttachmentSourceType::GoodsReceipt,
+            source_id: receipt.id,
+            original_name: "receipt-note.txt".into(),
+            declared_mime: "text/plain".into(),
+            visibility: AttachmentVisibility::Organization,
+            idempotency_key: "desktop-receive-only-attachment".into(),
+            content: "采购收货附件".as_bytes().to_vec(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        backend
+            .list_attachments(AttachmentSourceType::GoodsReceipt, receipt.id)
+            .await
+            .unwrap(),
+        vec![uploaded]
+    );
+    assert!(matches!(
+        backend
+            .upload_attachment(UploadAttachmentInput {
+                source_type: AttachmentSourceType::PurchaseOrder,
+                source_id: uuid::Uuid::new_v4(),
+                original_name: "purchase.txt".into(),
+                declared_mime: "text/plain".into(),
+                visibility: AttachmentVisibility::Organization,
+                idempotency_key: "desktop-receive-only-purchase-denied".into(),
+                content: b"must not upload".to_vec(),
+            })
+            .await,
+        Err(AppError::Forbidden(_))
     ));
 }
 
@@ -2197,6 +2323,7 @@ async fn shipment_signoff_exception_evidence_and_close_use_real_http_routes() {
     let (order, order_lines) = backend
         .create_sales_order(CreateSalesOrderInput {
             customer_id: customer.id,
+            team_id: None,
             lines: vec![CreateSalesOrderLineInput {
                 sku_id: sku.id,
                 ordered_qty: d("40"),
@@ -2429,4 +2556,61 @@ async fn shipment_signoff_exception_evidence_and_close_use_real_http_routes() {
         .any(|event| event.event_type == "closed"));
     let data = backend.load().await.unwrap();
     assert_eq!(data.shipments, vec![closed]);
+}
+
+#[tokio::test]
+async fn finance_document_void_http_request_replays_and_preserves_version_contract() {
+    let (config, _, _, db) = spawn_server_with_db().await;
+    let backend = BusinessBackend::new(config);
+    let data = backend.load().await.unwrap();
+    let document = FinanceDocument {
+        id: new_id(),
+        tenant_id: data.company.tenant_id,
+        organization_id: data.company.organization_id,
+        document_no: "FIN-BUSINESS-VOID".into(),
+        direction: FinanceDirection::Receivable,
+        partner_id: None,
+        source_document_type: "sales_order".into(),
+        source_document_id: new_id(),
+        amount: Money::new(Decimal::from(80), "amount").unwrap(),
+        settled_amount: Money::ZERO,
+        status: FinanceStatus::Open,
+        due_date: None,
+        version: 1,
+    };
+    let mut tx = db.begin().await.unwrap();
+    tx.insert_finance_document(&document).await.unwrap();
+    tx.commit().await.unwrap();
+
+    let input = VoidFinanceDocumentInput {
+        document_id: document.id,
+        expected_version: document.version,
+        reason: "重复登记作废".into(),
+        idempotency_key: "business-finance-void".into(),
+    };
+    let voided = backend.void_finance_document(input.clone()).await.unwrap();
+    let replay = backend.void_finance_document(input).await.unwrap();
+    assert_eq!(voided, replay);
+    assert_eq!(voided.status, FinanceStatus::Void);
+    assert_eq!(voided.version, 2);
+    assert!(matches!(
+        backend
+            .void_finance_document(VoidFinanceDocumentInput {
+                document_id: document.id,
+                expected_version: 2,
+                reason: "重复登记作废".into(),
+                idempotency_key: "business-finance-void-again".into(),
+            })
+            .await,
+        Err(AppError::Conflict(_))
+    ));
+    let documents = backend.list_finance_documents().await.unwrap();
+    assert_eq!(
+        documents
+            .iter()
+            .find(|document| document.id == document.id)
+            .unwrap()
+            .status,
+        FinanceStatus::Void
+    );
 }

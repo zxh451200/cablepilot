@@ -1,11 +1,11 @@
 use cablepilot_core::domain::partner::PartnerType;
-use cablepilot_core::domain::purchase::{FinanceDirection, PurchaseReturnStatus};
+use cablepilot_core::domain::purchase::{FinanceDirection, FinanceStatus, PurchaseReturnStatus};
 use cablepilot_core::domain::reel::QualityStatus;
 use cablepilot_desktop::backend::{
     CreateOrderInput, CreateOrderLineInput, CreatePartnerInput, CreatePurchaseReturnInput,
     CreateReceiptInput, CreateReceiptLineInput, PostPurchaseReturnInput, PurchaseReturnAction,
     PurchaseReturnActionInput, PurchaseReturnLineInput, SoloBackend, UpdatePurchaseReturnInput,
-    WorkspaceBackend,
+    VoidFinanceDocumentInput, WorkspaceBackend,
 };
 use rust_decimal::Decimal;
 use std::str::FromStr;
@@ -200,4 +200,90 @@ async fn solo_purchase_return_preserves_draft_lines_and_posts_credit_once() {
             .value(),
         d("18")
     );
+}
+
+#[tokio::test]
+async fn solo_finance_void_replays_with_local_actor_and_preserves_document() {
+    let path = std::env::temp_dir().join(format!(
+        "cablepilot-solo-finance-void-{}.sqlite",
+        uuid::Uuid::new_v4()
+    ));
+    let (backend, _) = SoloBackend::open(&path).await.unwrap();
+    let supplier = backend
+        .create_partner(CreatePartnerInput {
+            partner_code: "SUP-VOID".into(),
+            partner_type: PartnerType::Supplier,
+            legal_name: "作废测试供应商".into(),
+            display_name: "作废测试供应商".into(),
+            phone: None,
+            email: None,
+            payment_term_days: 30,
+            credit_limit: Decimal::ZERO,
+        })
+        .await
+        .unwrap();
+    let sku = backend
+        .create_sku("SKU-SOLO-VOID", "本机作废测试商品", true)
+        .await
+        .unwrap();
+    let (order, lines) = backend
+        .create_purchase_order(CreateOrderInput {
+            supplier_id: supplier.id,
+            lines: vec![CreateOrderLineInput {
+                sku_id: sku.id,
+                reel_count: 1,
+                expected_length_m: d("10"),
+                unit_cost: d("12"),
+            }],
+            note: None,
+        })
+        .await
+        .unwrap();
+    backend
+        .confirm_purchase_order(order.id, order.version)
+        .await
+        .unwrap();
+    let (receipt, _) = backend
+        .create_goods_receipt(CreateReceiptInput {
+            purchase_order_id: Some(order.id),
+            lines: vec![CreateReceiptLineInput {
+                purchase_order_line_id: Some(lines[0].id),
+                sku_id: sku.id,
+                reel_code: "R-SOLO-VOID".into(),
+                lot_code: None,
+                received_length_m: d("10"),
+                cost_value: d("120"),
+                quality_status: QualityStatus::Released,
+            }],
+            note: None,
+        })
+        .await
+        .unwrap();
+    backend.post_goods_receipt(receipt.id).await.unwrap();
+    let document = backend
+        .list_finance_documents()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|document| {
+            document.direction == FinanceDirection::Payable
+                && document.source_document_id == receipt.id
+        })
+        .unwrap();
+    let input = VoidFinanceDocumentInput {
+        document_id: document.id,
+        expected_version: document.version,
+        reason: "收货记录重复".into(),
+        idempotency_key: "solo-finance-void".into(),
+    };
+    let voided = backend.void_finance_document(input.clone()).await.unwrap();
+    assert_eq!(backend.void_finance_document(input).await.unwrap(), voided);
+    assert_eq!(voided.status, FinanceStatus::Void);
+    assert_eq!(voided.version, document.version + 1);
+    assert!(backend
+        .list_finance_documents()
+        .await
+        .unwrap()
+        .iter()
+        .any(|document| document.id == voided.id && document.status == FinanceStatus::Void));
 }
