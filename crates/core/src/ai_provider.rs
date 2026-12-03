@@ -1,6 +1,5 @@
 use crate::AppError;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 use std::str::FromStr;
 use std::time::Duration;
 
@@ -512,39 +511,60 @@ impl AiProvider for DeterministicAiProvider {
         inputs: &[String],
     ) -> Result<AiEmbeddingResponse, AppError> {
         validate_embeddings("deterministic", inputs)?;
-        let vocabulary = inputs
-            .iter()
-            .flat_map(|input| tokenize(input))
-            .collect::<std::collections::BTreeSet<_>>()
-            .into_iter()
-            .collect::<Vec<_>>();
+        // 固定维度的确定性哈希词袋：维度必须与输入批次无关，否则批量索引
+        // 与单条查询得到的向量维度不同，RAG 检索时 cosine 无法比较，全部落空。
         Ok(AiEmbeddingResponse {
             model: "deterministic".into(),
             vectors: inputs
                 .iter()
                 .map(|input| {
-                    let counts = tokenize(input).into_iter().fold(
-                        BTreeMap::<String, usize>::new(),
-                        |mut counts, token| {
-                            *counts.entry(token).or_default() += 1;
-                            counts
-                        },
-                    );
-                    vocabulary
-                        .iter()
-                        .map(|token| counts.get(token).copied().unwrap_or(0) as f32)
-                        .collect()
+                    let mut vector = vec![0.0f32; DETERMINISTIC_EMBEDDING_DIM];
+                    for token in tokenize(input) {
+                        let bucket = (stable_hash(&token) as usize) % DETERMINISTIC_EMBEDDING_DIM;
+                        vector[bucket] += 1.0;
+                    }
+                    vector
                 })
                 .collect(),
         })
     }
 }
 
+/// 确定性离线 Embedding 的固定维度。
+const DETERMINISTIC_EMBEDDING_DIM: usize = 256;
+
+/// FNV-1a 64 位哈希：确定性、无随机种子，保证同一 token 永远落到同一维度桶。
+fn stable_hash(input: &str) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in input.as_bytes() {
+        hash ^= *byte as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
 pub(crate) fn tokenize(input: &str) -> Vec<String> {
     input
         .split(|character: char| !character.is_alphanumeric())
         .filter(|token| !token.is_empty())
-        .map(str::to_lowercase)
+        .flat_map(|token| {
+            let token = token.to_lowercase();
+            // 中文没有空格分词；连续汉字按 2-gram 切分，使"额定电压"与
+            // "电缆额定电压"能共享"额定/定电/电压"等词，离线检索才有召回。
+            // 纯 ASCII（型号、数字、单位）保持整体，不拆成字符。
+            if token.is_ascii() {
+                vec![token]
+            } else {
+                let chars: Vec<char> = token.chars().collect();
+                if chars.len() < 2 {
+                    return vec![token];
+                }
+                chars
+                    .windows(2)
+                    .map(|pair| pair.iter().collect::<String>())
+                    .collect()
+            }
+        })
         .collect()
 }
 
@@ -591,8 +611,18 @@ mod tests {
             .embeddings("local", &["Cable Cable 12m".into(), "Cable".into()])
             .await
             .unwrap();
-        assert_eq!(response.vectors[0], vec![1.0, 2.0]);
-        assert_eq!(response.vectors[1], vec![0.0, 1.0]);
+        // 维度固定且与输入批次无关，批量索引与单条查询才能做 cosine 比较。
+        assert_eq!(response.vectors[0].len(), DETERMINISTIC_EMBEDDING_DIM);
+        assert_eq!(response.vectors[1].len(), DETERMINISTIC_EMBEDDING_DIM);
+        let cable_bucket = stable_hash("cable") as usize % DETERMINISTIC_EMBEDDING_DIM;
+        assert_eq!(response.vectors[0][cable_bucket], 2.0);
+        assert_eq!(response.vectors[1][cable_bucket], 1.0);
+        // 同一文本单独查询的向量必须与批量索引时的向量一致。
+        let single = provider
+            .embeddings("local", &["Cable".into()])
+            .await
+            .unwrap();
+        assert_eq!(single.vectors[0], response.vectors[1]);
         let mut request = AiChatRequest {
             messages: vec![AiMessage {
                 role: AiMessageRole::User,

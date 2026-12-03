@@ -182,8 +182,18 @@ fn assert_migration_guards() {
         .split_once("async fn lock_company_settings(")
         .unwrap()
         .0;
-    assert!(asset_lock.contains("FOR UPDATE"));
-    assert!(asset_lock.contains("fetch_optional(&mut *self.tx)"));
+    // 行锁 SQL 已提取到共享加载函数，lock_reel_asset 通过 for_update=true 启用它。
+    assert!(asset_lock.contains("load_reel_asset_row_on("));
+    assert!(asset_lock.contains("asset_id, true)"));
+    let row_loader = postgres
+        .split_once("async fn load_reel_asset_row_on(")
+        .unwrap()
+        .1
+        .split_once("fn same_asset_identity(")
+        .unwrap()
+        .0;
+    assert!(row_loader.contains("FOR UPDATE"));
+    assert!(row_loader.contains("fetch_optional(&mut *conn)"));
     assert!(postgres.contains("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY"));
     assert!(postgres.contains("validate_appended_events(current)"));
     let settings_lock = postgres

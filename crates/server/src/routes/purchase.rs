@@ -688,8 +688,8 @@ mod tests {
             user_id: new_id(),
             display_name: "受限采购".into(),
             permissions: vec![permission::PURCHASE_MANAGE.into()],
+            team_ids: Vec::new(),
             authorization: AuthorizationPolicy {
-                team_ids: Vec::new(),
                 data_scopes: vec![
                     DataScopeRule::allow("*", ScopeType::Tenant, None),
                     DataScopeRule::deny(
@@ -778,8 +778,8 @@ mod tests {
                 permission::PURCHASE_MANAGE.into(),
                 permission::FINANCE_MANAGE.into(),
             ],
+            team_ids: Vec::new(),
             authorization: AuthorizationPolicy {
-                team_ids: Vec::new(),
                 data_scopes: vec![DataScopeRule::allow("*", ScopeType::Tenant, None)],
                 field_permissions: vec![
                     FieldPermissionRule {

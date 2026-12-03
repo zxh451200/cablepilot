@@ -430,7 +430,17 @@ async fn assert_history_and_detail(server: &TestServer, reel_id: Uuid, inspectio
     )
     .await;
     assert_eq!(organization_history.status, 200, "{organization_history:?}");
-    assert_eq!(organization_history.body, json!([inspection]));
+    // 组织级历史包含该组织下所有盘号的检查；同一测试可能已为其它盘号创建检查，
+    // 因此只断言当前检查在列表内，而不是列表恰好只有一条。
+    assert!(
+        organization_history
+            .body
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item == inspection),
+        "组织历史必须包含当前检查：{organization_history:?}"
+    );
 
     let detail = request(
         server,

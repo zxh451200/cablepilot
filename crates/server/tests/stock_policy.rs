@@ -8,7 +8,9 @@ use cablepilot_core::domain::ids::{new_id, SkuId, WarehouseId};
 use cablepilot_core::domain::inventory::{
     BalanceKey, InventoryBalance, TransferOrder, TransferOrderLine, TransferOrderStatus,
 };
-use cablepilot_core::domain::location::{WarehouseLocation, WarehouseLocationId, WarehouseRack};
+use cablepilot_core::domain::location::{
+    WarehouseLocation, WarehouseLocationId, WarehouseRack, WarehouseZone, WarehouseZoneType,
+};
 use cablepilot_core::domain::master::{Company, Sku};
 use cablepilot_core::domain::partner::PartnerType;
 use cablepilot_core::domain::purchase::{PurchaseOrder, PurchaseOrderLine, PurchaseOrderStatus};
@@ -106,10 +108,21 @@ async fn spawn_server() -> TestServer {
     .await
     .unwrap();
 
-    let rack = WarehouseRack::new_with_name(
+    let zone = WarehouseZone::new(
         company.tenant_id,
         company.organization_id,
         warehouse_a,
+        "ZONE-01",
+        "安全库存测试区域",
+        WarehouseZoneType::Normal,
+        time::OffsetDateTime::now_utc(),
+    )
+    .unwrap();
+    let rack = WarehouseRack::new_in_zone(
+        company.tenant_id,
+        company.organization_id,
+        warehouse_a,
+        &zone,
         "RACK-01",
         "安全库存测试货架",
     )
@@ -131,6 +144,7 @@ async fn spawn_server() -> TestServer {
     )
     .unwrap();
     let mut tx = db.begin().await.unwrap();
+    tx.insert_warehouse_zone(&zone).await.unwrap();
     tx.insert_warehouse_rack(&rack).await.unwrap();
     tx.insert_warehouse_location(&location_a).await.unwrap();
     tx.insert_warehouse_location(&location_b).await.unwrap();

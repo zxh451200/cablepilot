@@ -5,6 +5,7 @@ use cablepilot_core::domain::fulfillment::{FulfillmentPlanStatus, PickingTaskSta
 use cablepilot_core::domain::identity::{permission, AuthContext, AuthorizationPolicy, NewUser};
 use cablepilot_core::domain::partner::PartnerType;
 use cablepilot_core::domain::purchase::NewPurchaseOrderLine;
+use cablepilot_core::domain::quantity::Meters;
 use cablepilot_core::domain::reel::QualityStatus;
 use cablepilot_core::domain::reservation::ReservationStatus;
 use cablepilot_core::domain::sales::NewSalesOrderLine;
@@ -27,6 +28,14 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use uuid::Uuid;
 
 const PASSWORD: &str = "fulfillment-http-password";
+
+/// 与 fulfillment 服务 storage_key("correct-actual", key) 一致的存储键格式。
+/// 服务侧把幂等键哈希后落库，测试必须按同一格式查询才能验证幂等声明。
+fn correct_actual_storage_key(key: &str) -> String {
+    use sha2::Digest;
+    let digest = sha2::Sha256::digest(format!("correct-actual\0{key}").as_bytes());
+    format!("fulfillment-correct-actual-{}", hex::encode(digest))
+}
 
 struct Server {
     addr: SocketAddr,
@@ -824,7 +833,7 @@ async fn fulfillment_http_review_recovery_and_cancel_are_idempotent_and_atomic()
     assert_eq!(corrected_scan.status, 200, "{corrected_scan:?}");
 
     let task_uuid = Uuid::parse_str(task_id).unwrap();
-    let task_before: (String, i64, Option<i64>, Option<String>, Option<String>) = sqlx::query(
+    let task_before: (String, i64, Option<i64>, Option<String>, Option<String>) = sqlx::query_as(
         "SELECT status, version, actual_qty_e6, picked_at, review_rejection_reason \
          FROM picking_tasks WHERE id = ?",
     )
@@ -832,7 +841,7 @@ async fn fulfillment_http_review_recovery_and_cancel_are_idempotent_and_atomic()
     .fetch_one(&server.pool)
     .await
     .unwrap();
-    let snapshots_before: Vec<(i64, String, i64, i64, Option<String>, Option<String>)> = sqlx::query(
+    let snapshots_before: Vec<(i64, String, i64, i64, Option<String>, Option<String>)> = sqlx::query_as(
         "SELECT revision, status, task_version, actual_qty_e6, invalidated_at, invalidation_reason \
          FROM fulfillment_review_snapshots WHERE task_id = ? ORDER BY revision",
     )
@@ -849,7 +858,7 @@ async fn fulfillment_http_review_recovery_and_cancel_are_idempotent_and_atomic()
     let claims_before: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM idempotency_keys WHERE tenant_id = ? AND key = ?")
             .bind(server.tenant)
-            .bind("recovery-correct-rollback")
+            .bind(correct_actual_storage_key("recovery-correct-rollback"))
             .fetch_one(&server.pool)
             .await
             .unwrap();
@@ -890,7 +899,7 @@ async fn fulfillment_http_review_recovery_and_cancel_are_idempotent_and_atomic()
         .unwrap();
     assert_eq!(failed_correct.status, 500, "{failed_correct:?}");
 
-    let task_after: (String, i64, Option<i64>, Option<String>, Option<String>) = sqlx::query(
+    let task_after: (String, i64, Option<i64>, Option<String>, Option<String>) = sqlx::query_as(
         "SELECT status, version, actual_qty_e6, picked_at, review_rejection_reason \
          FROM picking_tasks WHERE id = ?",
     )
@@ -899,7 +908,7 @@ async fn fulfillment_http_review_recovery_and_cancel_are_idempotent_and_atomic()
     .await
     .unwrap();
     assert_eq!(task_after, task_before, "失败修正必须回滚任务更新");
-    let snapshots_after: Vec<(i64, String, i64, i64, Option<String>, Option<String>)> = sqlx::query(
+    let snapshots_after: Vec<(i64, String, i64, i64, Option<String>, Option<String>)> = sqlx::query_as(
         "SELECT revision, status, task_version, actual_qty_e6, invalidated_at, invalidation_reason \
          FROM fulfillment_review_snapshots WHERE task_id = ? ORDER BY revision",
     )
@@ -926,7 +935,7 @@ async fn fulfillment_http_review_recovery_and_cancel_are_idempotent_and_atomic()
             "SELECT COUNT(*) FROM idempotency_keys WHERE tenant_id = ? AND key = ?",
         )
         .bind(server.tenant)
-        .bind("recovery-correct-rollback")
+        .bind(correct_actual_storage_key("recovery-correct-rollback"))
         .fetch_one(&server.pool)
         .await
         .unwrap(),
@@ -968,7 +977,7 @@ async fn fulfillment_http_review_recovery_and_cancel_are_idempotent_and_atomic()
         "SELECT response_json FROM idempotency_keys WHERE tenant_id = ? AND key = ?",
     )
     .bind(server.tenant)
-    .bind("recovery-correct-rollback")
+    .bind(correct_actual_storage_key("recovery-correct-rollback"))
     .fetch_one(&server.pool)
     .await
     .unwrap();
@@ -1068,7 +1077,7 @@ async fn fulfillment_http_review_recovery_and_cancel_are_idempotent_and_atomic()
         reel_after.remaining_cost_value, reel_before.remaining_cost_value,
         "取消不得移动盘号成本"
     );
-    assert_eq!(reel_after.reserved_length, Decimal::ZERO);
+    assert_eq!(reel_after.reserved_length, Meters::ZERO);
     assert_eq!(
         server
             .db

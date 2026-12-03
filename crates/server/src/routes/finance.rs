@@ -725,7 +725,14 @@ mod tests {
             document_no: document_no.into(),
             direction: FinanceDirection::Receivable,
             partner_id: None,
-            source_document_type: "sales_order".into(),
+            // 负数金额为贷项，按 schema 约束必须来源于采购退货；
+            // 正数仍记为销售订单来源，保持既有测试语义。
+            source_document_type: if amount < 0 {
+                "purchase_return"
+            } else {
+                "sales_order"
+            }
+            .into(),
             source_document_id: new_id(),
             amount: Money::new(Decimal::from(amount), "amount").unwrap(),
             settled_amount: Money::new(Decimal::from(settled_amount), "settled").unwrap(),
@@ -967,7 +974,10 @@ mod tests {
             )
             .await,
         );
-        assert!(today_aging["items"]
+        // 主单据已在本测试前半段被作废；作废单据不属于未核销账龄项目。
+        // 作废发生在今天，早于 as_of=today/tomorrow 的快照边界，时点还原不会
+        // 把它恢复为 Open，因此两个快照都不应包含它。
+        assert!(!today_aging["items"]
             .as_array()
             .unwrap()
             .iter()

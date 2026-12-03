@@ -710,6 +710,8 @@ mod tests {
             document_date: "2026-01-01".into(),
             status: SalesOrderStatus::Draft,
             approval_status: ApprovalStatus::NotRequired,
+            owner_user_id: None,
+            team_id: None,
             note: None,
             version: 1,
         };
@@ -725,8 +727,8 @@ mod tests {
             user_id: new_id(),
             display_name: "受限销售".into(),
             permissions: vec![permission::SALES_MANAGE.into()],
+            team_ids: Vec::new(),
             authorization: AuthorizationPolicy {
-                team_ids: Vec::new(),
                 data_scopes,
                 field_permissions: vec![FieldPermissionRule {
                     field: "*".into(),
@@ -869,8 +871,8 @@ mod tests {
             user_id: new_id(),
             display_name: "字段受限".into(),
             permissions: Vec::new(),
+            team_ids: Vec::new(),
             authorization: AuthorizationPolicy {
-                team_ids: Vec::new(),
                 data_scopes: Vec::new(),
                 field_permissions: vec![
                     cablepilot_core::domain::identity::FieldPermissionRule {

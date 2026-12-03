@@ -140,18 +140,23 @@ impl ReelAssetService {
             command.owner_partner_id,
             Money::new(command.deposit_amount, "deposit_amount")?,
         )?;
+        // created 事件复用资产创建时间：存储层把时间戳写成 TEXT，SQLite 触发器用
+        // 字符串比较 occurred_at < created_at；两次独立 now_utc() 的精度差异会让
+        // 字符串比较与服务层的 OffsetDateTime 比较不一致，偶发拒绝合法创建事件。
+        let mut created_event = ReelAssetEvent::new(
+            &asset,
+            ReelAssetEventKind::Created,
+            None,
+            asset.owner_partner_id,
+            Money::ZERO,
+            None,
+            command.actor_user_id,
+        );
+        created_event.occurred_at = asset.created_at;
         let state = ReelAssetState {
             asset: asset.clone(),
             deposit: ReelAssetDeposit::empty(asset.id),
-            events: vec![ReelAssetEvent::new(
-                &asset,
-                ReelAssetEventKind::Created,
-                None,
-                asset.owner_partner_id,
-                Money::ZERO,
-                None,
-                command.actor_user_id,
-            )],
+            events: vec![created_event],
         };
         tx.insert_reel_asset(&state.asset, &state.deposit, &state.events)
             .await?;
@@ -185,7 +190,11 @@ impl ReelAssetService {
         {
             return Ok(state);
         }
-        require_enabled(&mut tx, command.tenant_id).await?;
+        // 停用企业只禁止"新增占用"（借出）；归还/遗失/报废是存量结清动作，
+        // 必须继续放行，否则已收押金无法退还、盘具状态与押金台账永久失衡。
+        if command.action == ReelAssetAction::Lend {
+            require_enabled(&mut tx, command.tenant_id).await?;
+        }
         let mut state = tx
             .lock_reel_asset(command.tenant_id, command.organization_id, command.asset_id)
             .await?

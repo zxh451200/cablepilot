@@ -20,6 +20,10 @@ fn d(value: &str) -> Decimal {
 }
 
 struct Fixture {
+    // 必须持有临时目录：SQLite WAL 模式在后续 begin()/查询时会重新打开
+    // -wal/-shm 文件；若目录在 fixture() 返回时被删除，会偶发
+    // "unable to open database file"（code 14）。
+    _dir: tempfile::TempDir,
     db: Arc<SqliteDatabase>,
     pool: SqlitePool,
     company: Company,
@@ -152,6 +156,7 @@ async fn fixture() -> Fixture {
         .1
         .remove(0);
     Fixture {
+        _dir: dir,
         db,
         pool,
         company,

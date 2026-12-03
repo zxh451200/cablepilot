@@ -30,9 +30,12 @@ impl KnowledgeStore for SqliteKnowledgeStore {
         let chunks_json = serde_json::to_string(&chunks)
             .map_err(|error| AppError::Storage(format!("知识切片序列化失败：{error}")))?;
         let mut tx = self.pool.begin().await.map_err(crate::db_err)?;
+        // tenant_id / organization_id 是外键列，指向 tenants(id) / organizations(id)，
+        // 后两者主键以原生 BLOB UUID 存储。必须绑定原生 Uuid 而非 to_string()，
+        // 否则 TEXT 值与 BLOB 主键类型不匹配，触发 FOREIGN KEY constraint failed。
         sqlx::query("DELETE FROM knowledge_documents WHERE tenant_id = ? AND organization_id = ? AND attachment_id = ? AND source_sha256 = ? AND version = ?")
-            .bind(document.tenant_id.to_string())
-            .bind(document.organization_id.to_string())
+            .bind(document.tenant_id)
+            .bind(document.organization_id)
             .bind(document.attachment_id.to_string())
             .bind(&document.source_sha256)
             .bind(&document.version)
@@ -41,8 +44,8 @@ impl KnowledgeStore for SqliteKnowledgeStore {
             .map_err(crate::db_err)?;
         sqlx::query("INSERT INTO knowledge_documents (id, tenant_id, organization_id, attachment_id, source_sha256, version, document_json, chunks_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")
             .bind(document.id.to_string())
-            .bind(document.tenant_id.to_string())
-            .bind(document.organization_id.to_string())
+            .bind(document.tenant_id)
+            .bind(document.organization_id)
             .bind(document.attachment_id.to_string())
             .bind(&document.source_sha256)
             .bind(&document.version)
@@ -64,8 +67,8 @@ impl KnowledgeStore for SqliteKnowledgeStore {
         let rows = sqlx::query_as::<_, (String, String)>(
             "SELECT document_json, chunks_json FROM knowledge_documents WHERE tenant_id = ? AND organization_id = ? ORDER BY created_at DESC, id DESC LIMIT ?",
         )
-        .bind(tenant_id.to_string())
-        .bind(organization_id.to_string())
+        .bind(tenant_id)
+        .bind(organization_id)
         .bind(limit as i64)
         .fetch_all(&self.pool)
         .await

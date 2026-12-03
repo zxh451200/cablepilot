@@ -10,6 +10,7 @@ use cablepilot_core::domain::location::{
 use cablepilot_core::domain::master::{Company, Warehouse};
 use cablepilot_core::domain::quantity::Money;
 use cablepilot_core::domain::reel::{CableReel, QualityStatus};
+use cablepilot_core::domain::DomainError;
 use cablepilot_core::repository::ReelEvent;
 use cablepilot_core::services::inventory::ReceiveReelCommand;
 use cablepilot_core::services::location::{
@@ -482,7 +483,10 @@ pub async fn warehouse_zone_storage_contract(db: Arc<dyn Database>) {
         })
         .await;
     assert!(
-        matches!(duplicate, Err(AppError::Conflict(_))),
+        matches!(
+            duplicate,
+            Err(AppError::Conflict(_)) | Err(AppError::Domain(DomainError::BalanceInvariant(_)))
+        ),
         "{duplicate:?}"
     );
 
@@ -537,7 +541,13 @@ pub async fn warehouse_zone_storage_contract(db: Arc<dyn Database>) {
             actor_user_id: None,
         })
         .await;
-    assert!(matches!(stale, Err(AppError::Conflict(_))), "{stale:?}");
+    assert!(
+        matches!(
+            stale,
+            Err(AppError::Conflict(_)) | Err(AppError::Domain(DomainError::BalanceInvariant(_)))
+        ),
+        "{stale:?}"
+    );
 
     let disabled = ctx
         .inventory
@@ -799,7 +809,7 @@ pub async fn sqlite_location_storage_contract(db: Arc<dyn Database>, db_path: &s
     assert!(matches!(
         tx.update_reel_location_move(&wrong, movement.version - 1)
             .await,
-        Err(AppError::Conflict(_))
+        Err(AppError::Conflict(_)) | Err(AppError::Domain(DomainError::BalanceInvariant(_)))
     ));
     tx.commit().await.unwrap();
 

@@ -49,7 +49,11 @@ impl TestContext {
             quality: QualityService::new(db.clone()),
             attachments: AttachmentService::new(
                 db.clone(),
-                Arc::new(FileSystemAttachmentStore::new(dir.path().join("objects"))),
+                Arc::new(
+                    FileSystemAttachmentStore::new(dir.path().join("objects"))
+                        .await
+                        .unwrap(),
+                ),
             ),
             upload_slots: Arc::new(tokio::sync::Semaphore::new(1)),
             ai_tools: AiToolRegistry::new(db.clone()),
@@ -78,7 +82,12 @@ impl TestContext {
 async fn get_health(app: axum::Router) -> (StatusCode, Value, String) {
     // 不带 Authorization：验证健康检查确实公开，并经过完整 Axum 路由/Extension 管线。
     let response = app
-        .oneshot(Request::builder().uri("/api/v1/health").body(()).unwrap())
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/health")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
         .await
         .unwrap();
     let status = response.status();
@@ -99,7 +108,7 @@ async fn liveness_without_database_extension_is_public_and_ok() {
     assert_eq!(body["checks"]["database"]["status"], "not_configured");
     assert!(body["checks"].get("outbox").is_none());
     assert!(body["checks"].get("background_jobs").is_none());
-    assert!(!text.contains(context.company.name));
+    assert!(!text.contains(&context.company.name));
 }
 
 #[tokio::test]
@@ -125,8 +134,9 @@ async fn database_failure_returns_unavailable_without_raw_error() {
     let db = context.db.clone();
     let app = router_with_database(context.state, db.clone());
 
-    // 关闭共享连接池，确保后续 company 查询得到真实存储错误。
-    db.clone().close().await;
+    // SqliteDatabase 自身是 Clone；克隆内部数据库对象后关闭共享连接池，确保后续查询得到真实存储错误。
+    // 这里不能用 Arc::clone，因为 close(self) 需要消费 SqliteDatabase 本体。
+    (*db).clone().close().await;
     let raw_error = db.find_company().await.unwrap_err().to_string();
     assert!(!raw_error.is_empty());
 

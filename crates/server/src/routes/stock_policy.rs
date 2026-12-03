@@ -524,8 +524,8 @@ mod tests {
             user_id: new_id(),
             display_name: "受限用户".into(),
             permissions: vec![permission::INVENTORY_VIEW.into()],
+            team_ids: Vec::new(),
             authorization: AuthorizationPolicy {
-                team_ids: Vec::new(),
                 data_scopes: vec![DataScopeRule::allow("*", ScopeType::Tenant, None)],
                 field_permissions: vec![
                     FieldPermissionRule {
